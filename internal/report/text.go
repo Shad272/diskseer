@@ -55,7 +55,7 @@ func (p Printer) sevColor(s rules.Severity) string {
 
 func (p Printer) Print(snap model.Snapshot, fs []rules.Finding) {
 	p.header(snap)
-	p.verdict(fs, snap.Elevated)
+	p.verdict(snap, fs)
 	p.findings(fs)
 	p.inventory(snap)
 }
@@ -63,13 +63,17 @@ func (p Printer) Print(snap model.Snapshot, fs []rules.Finding) {
 func (p Printer) header(s model.Snapshot) {
 	sys := s.System
 	l := p.Lang
+	stamp := l.S("scan time unavailable", "ora scansione non disponibile")
+	if !s.Time.IsZero() {
+		stamp = s.Time.Format(l.S("2006-01-02 15:04", "02/01/2006 15:04"))
+	}
 	fmt.Fprintln(p.W)
 	fmt.Fprintf(p.W, "  %s  %s\n", p.c(bold, "diskseer"),
-		p.c(dim, s.Time.Format(l.S("2006-01-02 15:04", "02/01/2006 15:04"))))
+		p.c(dim, stamp))
 	fmt.Fprintln(p.W)
 	fmt.Fprintf(p.W, "  %s %s · %s\n", sys.Manufacturer, sys.Model, sys.Chassis)
 	fmt.Fprintf(p.W, "  %s · %s\n", sys.CPU,
-		l.F("%d cores / %d threads · %.1f GB RAM", "%d core / %d thread · %.1f GB RAM",
+		l.F("%d cores / %d threads · %.1f GiB RAM", "%d core / %d thread · %.1f GiB RAM",
 			sys.Cores, sys.Threads, float64(sys.RAMBytes)/(1024*1024*1024)))
 	fmt.Fprintf(p.W, "  %s (%s)\n", sys.OS, sys.OSVersion)
 }
@@ -105,25 +109,30 @@ func Summary(l i18n.Lingua, fs []rules.Finding) string {
 	}
 }
 
-func (p Printer) verdict(fs []rules.Finding, elevato bool) {
+func (p Printer) verdict(snap model.Snapshot, fs []rules.Finding) {
 	l := p.Lang
 	overall := rules.Overall(fs)
+	label, summary := overall.Label(l), Summary(l, fs)
+	incomplete := rules.HasIncompleteCoverage(snap)
+	if incomplete && overall < rules.SevWarn {
+		label = l.S("UNVERIFIED", "NON VERIFICATO")
+		summary = l.S("no warnings in the available data", "nessun avviso nei dati disponibili")
+		overall = rules.SevInfo
+	}
 
 	fmt.Fprintln(p.W)
 	fmt.Fprintf(p.W, "  %s\n", p.c(dim, strings.Repeat("─", wrapWidth)))
 	fmt.Fprintf(p.W, "  %s  %s\n",
-		p.c(bold+p.sevColor(overall), l.S("RESULT: ", "ESITO: ")+overall.Label(l)),
-		Summary(l, fs))
+		p.c(bold+p.sevColor(overall), l.S("RESULT: ", "ESITO: ")+label), summary)
 
 	// L'avvertenza sta dentro il riquadro dell'esito, non in fondo ai verdetti:
 	// è il punto che chiunque guarda per primo, e spesso l'unico che legge
 	// davvero. Un referto parziale scambiato per completo è peggio di nessun
 	// referto, perché dà una sicurezza che non c'è.
-	if !elevato {
+	if incomplete {
 		fmt.Fprintf(p.W, "  %s  %s\n",
 			p.c(bold+yellow, l.S("PARTIAL DIAGNOSIS", "DIAGNOSI PARZIALE")),
-			l.S("run without administrator privileges",
-				"eseguita senza privilegi di amministratore"))
+			l.S("some checks could not be completed", "alcuni controlli sono rimasti incompleti"))
 	}
 
 	fmt.Fprintf(p.W, "  %s\n", p.c(dim, strings.Repeat("─", wrapWidth)))
@@ -139,6 +148,15 @@ func (p Printer) findings(fs []rules.Finding) {
 		fmt.Fprintf(p.W, "  %s  %s\n", p.c(bold+p.sevColor(f.Severity), label),
 			p.c(dim, f.Area+" · "+f.Target))
 		fmt.Fprintf(p.W, "  %s\n", p.c(bold, f.Title))
+		var metadata []string
+		for _, label := range []string{f.Source.Label(p.Lang), f.Observation.Label(p.Lang), f.Confidence.Label(p.Lang)} {
+			if label != "" {
+				metadata = append(metadata, label)
+			}
+		}
+		if len(metadata) > 0 {
+			fmt.Fprintf(p.W, "  %s\n", p.c(dim, strings.Join(metadata, " · ")))
+		}
 		for _, line := range wrap(f.Detail, wrapWidth-2) {
 			fmt.Fprintf(p.W, "  %s\n", line)
 		}
@@ -166,9 +184,9 @@ func (p Printer) inventory(s model.Snapshot) {
 		if media == "" || media == "Unspecified" {
 			media = "?"
 		}
-		line := fmt.Sprintf("%s%-5s %-32s %7.1f GB  %-5s %s",
+		line := fmt.Sprintf("%s%-5s %-32s %7.1f GiB  %-5s %s",
 			mark, media, trunc(d.Model, 32),
-			float64(d.SizeBytes)/(1024*1024*1024), d.BusType, d.HealthStatus)
+			float64(d.SizeBytes)/(1024*1024*1024), d.BusType, rules.StorageCoverage(d).Label(l))
 		if d.TemperatureC != nil {
 			line += fmt.Sprintf("  %d°C", *d.TemperatureC)
 		}
@@ -178,7 +196,11 @@ func (p Printer) inventory(s model.Snapshot) {
 	fmt.Fprintln(p.W)
 	fmt.Fprintf(p.W, "  %s\n", p.c(bold, l.S("Volumes", "Volumi")))
 	for _, v := range s.Volumes {
-		fmt.Fprintf(p.W, "    %s:  %-6s %7.1f GB %s, %7.1f GB %s (%4.1f%%)  %s\n",
+		if v.ReadError != "" || v.SizeBytes == 0 || v.FreeBytes > v.SizeBytes {
+			fmt.Fprintf(p.W, "    %s:  %-6s %s\n", v.DriveLetter, v.FileSystem, l.S("Free space unavailable", "Spazio libero non disponibile"))
+			continue
+		}
+		fmt.Fprintf(p.W, "    %s:  %-6s %7.1f GiB %s, %7.1f GiB %s (%4.1f%%)  %s\n",
 			v.DriveLetter, v.FileSystem,
 			float64(v.SizeBytes)/(1024*1024*1024), l.S("total", "totali"),
 			float64(v.FreeBytes)/(1024*1024*1024), l.S("free", "liberi"),
@@ -188,10 +210,17 @@ func (p Printer) inventory(s model.Snapshot) {
 }
 
 func trunc(s string, n int) string {
-	if len(s) <= n {
-		return s
+	if len(s) > n {
+		count, last := 0, 0
+		for offset := range s {
+			if count == n {
+				return s[:last] + "…"
+			}
+			last = offset
+			count++
+		}
 	}
-	return s[:n-1] + "…"
+	return s
 }
 
 // wrap manda a capo sui limiti di parola. Volutamente semplice: il testo dei

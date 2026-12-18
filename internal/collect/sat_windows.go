@@ -3,9 +3,11 @@
 package collect
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/shad272/diskseer/internal/model"
@@ -96,39 +98,58 @@ func cdbAtaPassThrough12() []byte {
 	return cdb
 }
 
-// readSMARTViaSAT interroga un disco dietro un ponte USB.
-func readSMARTViaSAT(deviceID string) (*model.SMARTData, error) {
-	var risultato *model.SMARTData
-
-	err := suDispositivo(deviceID, func(h syscall.Handle) error {
-		var ultimo error
-		// I due formati non sono intercambiabili e nessuno è universale:
-		// si prova il più moderno e si ripiega sull'altro.
-		for _, cdb := range [][]byte{cdbAtaPassThrough16(), cdbAtaPassThrough12()} {
-			s, err := inviaComandoSAT(h, cdb)
-			if err == nil {
-				risultato = s
-				return nil
+func readSMARTOnSAT(ctx context.Context, h syscall.Handle) (*model.SMARTData, error) {
+	// Share the command budget across both formats. Windows SCSI pass-through
+	// is synchronous and the driver owns the timeout once a call starts.
+	ctx, cancel := context.WithTimeout(ctx, satTimeoutSec*time.Second)
+	defer cancel()
+	var failed error
+	// Bridges may implement just one of the two CDB formats.
+	for _, cdb := range [][]byte{cdbAtaPassThrough16(), cdbAtaPassThrough12()} {
+		timeout := satCommandTimeout(ctx, time.Now())
+		if timeout == 0 {
+			if failed != nil {
+				return nil, failed
 			}
-			ultimo = err
+			return nil, telemetryError{"temporary_error", "collection cancelled"}
 		}
-		return ultimo
-	})
-	if err != nil {
-		return nil, err
+		s, err := inviaComandoSAT(h, cdb, timeout)
+		if err == nil {
+			return s, nil
+		}
+		if !canTryAlternateHealthCommand(err) {
+			return nil, err
+		}
+		failed = moreSpecificHealthError(failed, err)
 	}
-	return risultato, nil
+	return nil, failed
 }
 
-func inviaComandoSAT(h syscall.Handle, cdb []byte) (*model.SMARTData, error) {
+func satCommandTimeout(ctx context.Context, now time.Time) uint32 {
+	if ctx.Err() != nil {
+		return 0
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := deadline.Sub(now)
+		if remaining < time.Second {
+			return 0
+		}
+		if remaining < satTimeoutSec*time.Second {
+			return uint32(remaining / time.Second)
+		}
+	}
+	return satTimeoutSec
+}
+
+func inviaComandoSAT(h syscall.Handle, cdb []byte, timeout uint32) (*model.SMARTData, error) {
 	buf := make([]byte, satDataOffset+satDataSize)
 
 	binary.LittleEndian.PutUint16(buf[0:], uint16(sizeScsiPassThrough))
-	buf[6] = byte(len(cdb))                                // CdbLength
-	buf[7] = senseBufferSize                               // SenseInfoLength
-	buf[8] = scsiDataIn                                    // DataIn
-	binary.LittleEndian.PutUint32(buf[12:], satDataSize)   // DataTransferLength
-	binary.LittleEndian.PutUint32(buf[16:], satTimeoutSec) // TimeOutValue
+	buf[6] = byte(len(cdb))                              // CdbLength
+	buf[7] = senseBufferSize                             // SenseInfoLength
+	buf[8] = scsiDataIn                                  // DataIn
+	binary.LittleEndian.PutUint32(buf[12:], satDataSize) // DataTransferLength
+	binary.LittleEndian.PutUint32(buf[16:], timeout)     // TimeOutValue in seconds
 	// DataBufferOffset è uno scostamento dall'inizio di questa struttura, non
 	// un puntatore: è il motivo per cui questa variante è più semplice da usare
 	// da Go in sicurezza.
@@ -150,25 +171,61 @@ func inviaComandoSAT(h syscall.Handle, cdb []byte) (*model.SMARTData, error) {
 	if err != nil {
 		return nil, fmt.Errorf("comando SAT (%d byte) rifiutato: %w", len(cdb), err)
 	}
-	if returned < uint32(satDataOffset+satDataSize) {
-		return nil, fmt.Errorf("incomplete SAT response: %d bytes", returned)
+	return parseSATResponse(buf, returned)
+}
+
+func parseSATResponse(buf []byte, returned uint32) (*model.SMARTData, error) {
+	if returned < uint32(sizeScsiPassThrough) || uint64(returned) > uint64(len(buf)) ||
+		binary.LittleEndian.Uint16(buf) != uint16(sizeScsiPassThrough) {
+		return nil, telemetryError{"invalid_response", "invalid SAT response header length"}
 	}
 
 	// ScsiStatus diverso da zero significa che il ponte o il disco hanno
 	// rifiutato il comando. Windows in questo caso non segnala alcun errore:
 	// la chiamata riesce, ed è la struttura a contenere il rifiuto.
 	if stato := buf[2]; stato != 0 {
-		return nil, fmt.Errorf("comando SAT (%d byte) respinto dal dispositivo: stato SCSI %d",
-			len(cdb), stato)
+		return nil, satStatusError(buf[:int(returned)], stato)
 	}
 
-	attrs := parseSMARTAttributes(buf[satDataOffset:])
-	if len(attrs) == 0 {
-		// Alcuni ponti accettano il comando e restituiscono un blocco vuoto
-		// invece di dichiarare che non sanno tradurlo. Va trattato come un
-		// fallimento, non come "disco senza attributi".
-		return nil, fmt.Errorf("il ponte ha accettato il comando SAT (%d byte) ma non ha restituito dati",
-			len(cdb))
+	offset := uint64(binary.LittleEndian.Uint32(buf[satBufferField:]))
+	if pointerSize == 8 {
+		offset = binary.LittleEndian.Uint64(buf[satBufferField:])
 	}
-	return &model.SMARTData{Attributes: attrs}, nil
+	if binary.LittleEndian.Uint32(buf[12:]) != satDataSize ||
+		offset != uint64(satDataOffset) || uint64(returned) < offset+satDataSize {
+		return nil, telemetryError{"invalid_response", "invalid SAT response payload bounds"}
+	}
+	return parseSMARTPage(buf[satDataOffset : satDataOffset+satDataSize])
+}
+
+func satStatusError(buf []byte, status byte) error {
+	state := model.HealthAvailability("unavailable")
+	switch status {
+	case 0x08, 0x28: // BUSY, TASK SET FULL
+		state = "temporary_error"
+	case 0x02: // CHECK CONDITION
+		offset := uint64(binary.LittleEndian.Uint32(buf[satSenseField:]))
+		length := uint64(buf[7])
+		if offset >= uint64(sizeScsiPassThrough) && length != 0 && offset+length <= uint64(len(buf)) {
+			sense := buf[int(offset):int(offset+length)]
+			var key, code, qualifier byte
+			switch sense[0] & 0x7f {
+			case 0x70, 0x71: // fixed format sense
+				if len(sense) >= 14 && sense[7] >= 6 {
+					key, code, qualifier = sense[2]&0xf, sense[12], sense[13]
+				}
+			case 0x72, 0x73: // descriptor format sense
+				if len(sense) >= 8 {
+					key, code, qualifier = sense[1]&0xf, sense[2], sense[3]
+				}
+			}
+			switch {
+			case key == 0x05 && qualifier == 0 && (code == 0x20 || code == 0x24):
+				state = "unsupported"
+			case key == 0x02 || key == 0x06 || key == 0x0b: // NOT READY, UNIT ATTENTION, ABORTED COMMAND
+				state = "temporary_error"
+			}
+		}
+	}
+	return telemetryError{state, fmt.Sprintf("SAT command rejected (SCSI status 0x%02x)", status)}
 }

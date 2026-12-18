@@ -13,12 +13,15 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/shad272/diskseer/internal/collect"
@@ -29,12 +32,16 @@ import (
 	"github.com/shad272/diskseer/internal/platform"
 	"github.com/shad272/diskseer/internal/report"
 	"github.com/shad272/diskseer/internal/rules"
+	"github.com/shad272/diskseer/internal/safefile"
 	"github.com/shad272/diskseer/internal/settings"
 	"github.com/shad272/diskseer/internal/terminal"
 	"github.com/shad272/diskseer/internal/tuning"
 )
 
-const version = "1.2.0"
+const version = "2.0.0-alpha.2"
+
+// Set by the local release build. Default builds do not claim a Git revision.
+var buildRevision = "unrecorded"
 
 // main non fa altro che decidere con quale codice uscire.
 //
@@ -59,7 +66,9 @@ var activeProfile tuning.Profile
 func raccogli() (model.Snapshot, error) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	return collect.CollectContext(ctx, activeProfile)
+	snap, err := collect.CollectContext(ctx, activeProfile)
+	snap.SchemaVersion = model.SnapshotSchema
+	return snap, err
 }
 
 func esegui() int {
@@ -71,14 +80,18 @@ func esegui() int {
 		diagnostics  = flag.Bool("diagnostics", false, "print capability and launch diagnostics as JSON, without reading disks")
 		lang         = flag.String("lang", "en", "report language: en or it")
 		asJSON       = flag.Bool("json", false, "print raw data as JSON instead of the report")
+		findingsJSON = flag.Bool("findings-json", false, "print versioned findings and storage coverage as JSON")
+		input        = flag.String("input", "", "diagnose a local snapshot file without reading hardware")
+		compare      = flag.String("compare", "", "compare a previous snapshot to --input (requires --same-device N)")
+		sameDevice   = flag.String("same-device", "", "confirm the numeric index identifies the same physical device in both snapshots")
 		noColor      = flag.Bool("no-color", false, "disable ANSI colours")
 		showVersion  = flag.Bool("version", false, "print the version and exit")
+		showBuild    = flag.Bool("build-info", false, "print build provenance as JSON and exit")
 		htmlPath     = flag.String("html", "", "save the report as an HTML page at the given path")
 		technician   = flag.String("technician", "", "name of whoever ran the diagnosis, printed on the report")
 		contact      = flag.String("contact", "", "contact details of whoever ran the diagnosis")
 		customer     = flag.String("customer", "", "customer name, printed on the report")
-		noElevate    = flag.Bool("no-elevate", false, "do not request administrator privileges at startup")
-		anonymous    = flag.Bool("anonymous", false, "strip make, model and timestamps from the machine data")
+		anonymous    = flag.Bool("anonymous", false, "redact identifying fields and timestamps")
 		showGUI      = flag.Bool("gui", false, "open the report in the default browser")
 		watch        = flag.Bool("watch", false, "keep running and refresh the readings continuously")
 		interval     = flag.Duration("interval", 3*time.Second, "how often to refresh in watch mode (minimum 1s)")
@@ -86,12 +99,53 @@ func esegui() int {
 		plain        = flag.Bool("ascii", false, "use plain characters only, for consoles that cannot draw the rest")
 		unicode      = flag.Bool("unicode", false, "use the decorated characters even if the console was not recognised")
 	)
+	flag.Bool("no-elevate", false, "start without requesting administrator privileges (default)")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "diskseer: unexpected positional arguments; see --help")
+		return 3
+	}
 
 	if *showVersion {
 		fmt.Printf("diskseer %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 		return 0
 	}
+	if *showBuild {
+		info := map[string]string{"version": version, "os": runtime.GOOS, "arch": runtime.GOARCH, "go": runtime.Version(), "revision": buildRevision}
+		if err := json.NewEncoder(os.Stdout).Encode(info); err != nil {
+			fmt.Fprintln(os.Stderr, "diskseer:", err)
+			return 3
+		}
+		return 0
+	}
+	for _, name := range []string{"input", "compare", "same-device", "html", "terminal", "profile"} {
+		if scrittoDaRigaDiComando(name) && strings.TrimSpace(flag.Lookup(name).Value.String()) == "" {
+			fmt.Fprintf(os.Stderr, "diskseer: --%s requires a value\n", name)
+			return 3
+		}
+	}
+	switch *lang {
+	case "en", "EN", "en-US", "en-GB", "it", "IT", "it-IT", "ita":
+	default:
+		fmt.Fprintln(os.Stderr, "diskseer: --lang must be en or it")
+		return 3
+	}
+	if *interval < time.Second || *plain && *unicode || *showMenu && (*watch || *showGUI || *htmlPath != "") ||
+		*diagnostics && (*asJSON || *findingsJSON || *showMenu || *watch || *showGUI || *htmlPath != "") ||
+		*asJSON && *findingsJSON || (*asJSON || *findingsJSON) && (*watch || *showMenu || *showGUI || *htmlPath != "") ||
+		*input != "" && (*watch || *showMenu || *diagnostics) ||
+		*compare != "" && (*input == "" || *sameDevice == "" || *findingsJSON || *anonymous || *htmlPath != "" || *showGUI) ||
+		*compare == "" && *sameDevice != "" {
+		fmt.Fprintln(os.Stderr, "diskseer: incompatible output or snapshot options; see --help")
+		return 3
+	}
+	if *htmlPath != "" {
+		if err := validateReportPath(*input, *htmlPath); err != nil {
+			fmt.Fprintln(os.Stderr, "diskseer:", err)
+			return 3
+		}
+	}
+	machineOutput := *asJSON || *findingsJSON
 
 	ansiOK := report.PrepareConsole()
 
@@ -100,6 +154,8 @@ func esegui() int {
 	// scrive un'opzione la sta chiedendo adesso, per questa esecuzione, e deve
 	// vincere su una scelta fatta settimane fa dentro un menu.
 	cfg := settings.Carica()
+	caps := platform.Detect()
+	normalizeSavedOptions(&cfg, caps)
 	if scrittoDaRigaDiComando("terminal") {
 		cfg.Terminal = *terminalFlag
 	}
@@ -109,7 +165,6 @@ func esegui() int {
 	if scrittoDaRigaDiComando("workers") {
 		cfg.Workers = *workersFlag
 	}
-	caps := platform.Detect()
 	var profileErr error
 	activeProfile, profileErr = tuning.Select(caps, cfg.Profile, cfg.Workers)
 	if profileErr != nil || !terminal.Valid(cfg.Terminal) {
@@ -117,7 +172,7 @@ func esegui() int {
 		return 3
 	}
 	activeProfile.Apply()
-	req := terminal.Request{Preference: cfg.Terminal, Direct: *direct, Child: terminalChild, NonInteractive: *asJSON || *diagnostics, Explicit: scrittoDaRigaDiComando("terminal") && *terminalFlag != "auto"}
+	req := terminal.Request{Preference: cfg.Terminal, Direct: *direct || elevate.Elevato(), Child: terminalChild, NonInteractive: machineOutput || *diagnostics || *input != "", Explicit: scrittoDaRigaDiComando("terminal") && *terminalFlag != "auto"}
 	var candidates []terminal.Candidate
 	var discoveryLog []string
 	// No discovery subprocesses, new windows or log noise for pipes/scripts.
@@ -129,12 +184,15 @@ func esegui() int {
 		for _, c := range candidates {
 			kinds = append(kinds, c.Kind)
 		}
-		_ = json.NewEncoder(os.Stdout).Encode(struct {
+		if err := json.NewEncoder(os.Stdout).Encode(struct {
 			Capabilities platform.Capabilities
 			Profile      tuning.Profile
 			Candidates   []string
 			Log          []string
-		}{caps, activeProfile, kinds, discoveryLog})
+		}{caps, activeProfile, kinds, discoveryLog}); err != nil {
+			fmt.Fprintln(os.Stderr, "diskseer:", err)
+			return 3
+		}
 		return 0
 	}
 	candidates, _ = terminal.Select(caps, req, candidates)
@@ -173,6 +231,9 @@ func esegui() int {
 	coloriConsentiti := !*noColor && os.Getenv("NO_COLOR") == ""
 
 	l := i18n.Da(cfg.Language)
+	if *compare != "" {
+		return runComparison(*compare, *input, *sameDevice, *asJSON, l, os.Stdout, os.Stderr)
+	}
 	colore := ansiOK && coloriConsentiti && cfg.Colors
 
 	// La scelta dei caratteri ha tre livelli, dal più immediato al più lontano:
@@ -189,61 +250,64 @@ func esegui() int {
 	}
 	uscita := report.Uscita(os.Stdout, piano)
 
-	if !*asJSON {
+	if !machineOutput {
 		fmt.Fprint(uscita, report.Banner(colore))
 	}
 
 	// Il menu compare solo quando c'è una persona davanti: con un doppio clic,
 	// o quando lo si chiede. Mai in modalità JSON, che serve agli script, e mai
 	// insieme a --watch, che è già una schermata interattiva per conto suo.
-	modalitaMenu := (*showMenu || (caps.OwnConsole && !scrittoDaRigaDiComando("menu") && !*showGUI && *htmlPath == "")) && !*asJSON && !*watch
-
-	// Col doppio clic i privilegi si chiedono subito, prima di leggere i dischi:
-	// senza, SATA e USB restano al buio, e chi apre il programma una volta sola
-	// riceve una diagnosi a metà senza aver scelto niente. Se rifiuta, il
-	// programma prosegue e il referto lo dichiara parziale; il menu permette di
-	// riprovare. Vedi chiediPrivilegi per i casi in cui non si chiede.
-	if chiediPrivilegi(*noElevate, *asJSON, l) {
-		return 0
-	}
+	modalitaMenu := (*showMenu || (caps.OwnConsole && !scrittoDaRigaDiComando("menu") && !*showGUI && *htmlPath == "")) && !machineOutput && !*watch && *input == ""
 
 	// La rotella gira solo se c'è uno schermo a guardarla. Con l'uscita
 	// rediretta su file i ritorni a capo lascerebbero una scia di rotelle
 	// sovrapposte dentro il file, e in modalità JSON romperebbero il formato.
 	var attesa *report.Attesa
-	if ansiOK && !*asJSON {
+	if ansiOK && !machineOutput && *input == "" {
 		attesa = report.Printer{W: uscita, Color: colore, Lang: l}.
 			Attendi(l.S("loading", "caricamento"))
-	} else if !*asJSON {
+	} else if !machineOutput && *input == "" {
 		fmt.Fprintln(uscita, l.S("Reading inventory and drive counters. Ctrl+C cancels.", "Lettura inventario e contatori dei dischi. Ctrl+C annulla."))
 	}
 
-	snap, err := raccogli()
+	var snap model.Snapshot
+	var err error
+	if *input != "" {
+		snap, err = readSnapshot(*input)
+		if !machineOutput {
+			fmt.Fprintln(uscita, l.S("Diagnosing an imported snapshot.", "Diagnosi di uno snapshot importato."))
+		}
+	} else {
+		snap, err = raccogli()
+	}
 	attesa.Ferma()
 
 	if err != nil && !modalitaMenu {
 		fmt.Fprintln(os.Stderr, "diskseer: data collection failed:", err)
 		return 3
 	}
+	snap.SchemaVersion = model.SnapshotSchema
 
-	// L'anonimizzazione va fatta subito dopo la raccolta, prima che i dati
-	// vengano usati da qualunque cosa: così nessun percorso del programma può
-	// far uscire un dato identificativo per distrazione.
-	if *anonymous {
-		snap.Anonimizza()
-	}
+	view := snapshotForOutput(snap, *anonymous)
 
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(snap); err != nil {
+		if err := enc.Encode(view); err != nil {
 			fmt.Fprintln(os.Stderr, "diskseer:", err)
 			return 3
 		}
 		return 0
 	}
 
-	findings := rules.Run(snap, l)
+	findings := rules.Run(view, l)
+	if *findingsJSON {
+		if err := writeFindingsJSON(os.Stdout, view, findings); err != nil {
+			fmt.Fprintln(os.Stderr, "diskseer:", err)
+			return 3
+		}
+		return codiceEsito(findings)
+	}
 	stampante := report.Printer{W: uscita, Color: colore, Lang: l}
 
 	// Modalità interattiva: si mostra la diagnosi e poi si lascia decidere.
@@ -255,7 +319,7 @@ func esegui() int {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "diskseer: data collection failed:", err)
 		} else {
-			stampante.Print(snap, findings)
+			stampante.Print(view, findings)
 		}
 		return eseguiMenu(&sessione{
 			snap:             snap,
@@ -283,15 +347,19 @@ func esegui() int {
 		Contact:    cfg.Contact,
 		Customer:   cfg.Customer,
 		Version:    version,
+		Imported:   *input != "",
+	}
+	if *anonymous || snap.Redacted {
+		opts.Technician, opts.Contact, opts.Customer = "", "", ""
 	}
 
 	percorsoHTML := *htmlPath
 	erroreOutput := false
 	if percorsoHTML == "" && *showGUI {
-		percorsoHTML = (&sessione{cfg: cfg}).percorsoAccanto(nomeReferto())
+		percorsoHTML = (&sessione{cfg: cfg}).percorsoAccanto(nomeReferto(view.Redacted))
 	}
 	if percorsoHTML != "" {
-		if err := report.WriteHTMLLang(percorsoHTML, l, snap, findings, opts); err != nil {
+		if err := report.WriteHTMLLang(percorsoHTML, l, view, findings, opts); err != nil {
 			// Un referto non salvato non deve far perdere la diagnosi appena
 			// fatta: si segnala e si continua a stamparla a schermo.
 			fmt.Fprintln(os.Stderr, "diskseer: HTML report not saved:", err)
@@ -304,21 +372,21 @@ func esegui() int {
 	// lui, riscrive lui il referto, e finisce solo quando l'utente lo ferma.
 	if *watch {
 		if *showGUI && percorsoHTML != "" {
-			apriNelBrowser(percorsoHTML)
+			erroreOutput = !apriNelBrowser(percorsoHTML)
 		}
-		codice := ciclaDalVivo(stampante, &snap, ansiOK, cfg.Durata(), percorsoHTML, opts)
+		codice := ciclaDalVivo(stampante, &snap, ansiOK, cfg.Durata(), percorsoHTML, opts, *anonymous)
 		if erroreOutput {
 			return 3
 		}
 		return codice
 	}
 
-	stampante.Print(snap, findings)
+	stampante.Print(view, findings)
 
 	if percorsoHTML != "" {
 		fmt.Fprintf(uscita, "  %s %s\n\n", l.S("Report saved to:", "Referto salvato in:"), percorsoHTML)
 		if *showGUI {
-			apriNelBrowser(percorsoHTML)
+			erroreOutput = !apriNelBrowser(percorsoHTML)
 		}
 	}
 
@@ -346,10 +414,43 @@ func scrittoDaRigaDiComando(nome string) bool {
 	return trovato
 }
 
-func apriNelBrowser(percorso string) {
+func normalizeSavedOptions(cfg *settings.Config, caps platform.Capabilities) {
+	if !terminal.Valid(cfg.Terminal) || cfg.Terminal == "" {
+		cfg.Terminal = settings.TerminaleQuestaFinestra
+	}
+	if _, err := tuning.Select(caps, cfg.Profile, cfg.Workers); err != nil {
+		cfg.Profile, cfg.Workers = "auto", 0
+	}
+}
+
+func validateReportPath(input, output string) error {
+	dst, err := safefile.LocalPath(output)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Ext(dst), ".html") {
+		return fmt.Errorf("choose a local .html file for the dashboard")
+	}
+	if input != "" {
+		src, err := safefile.LocalPath(input)
+		if err != nil {
+			return err
+		}
+		a, _ := os.Stat(src)
+		b, _ := os.Stat(dst)
+		if strings.EqualFold(src, dst) || (a != nil && b != nil && os.SameFile(a, b)) {
+			return fmt.Errorf("the report would overwrite its input snapshot")
+		}
+	}
+	return nil
+}
+
+func apriNelBrowser(percorso string) bool {
 	if err := gui.Open(percorso); err != nil {
 		fmt.Fprintln(os.Stderr, "diskseer: GUI not opened:", err)
+		return false
 	}
+	return true
 }
 
 func codiceEsito(findings []rules.Finding) int {
@@ -363,47 +464,20 @@ func codiceEsito(findings []rules.Finding) int {
 }
 
 // nomeReferto distingue anche diagnosi consecutive nello stesso minuto.
-func nomeReferto() string {
+func nomeReferto(redacted bool) string {
+	if redacted {
+		return redactedFilename("diskseer-report-", ".html")
+	}
 	return "diskseer-report-" + time.Now().Format("2006-01-02-150405.000000000") + ".html"
 }
 
-// chiediPrivilegi rilancia il programma come amministratore quando serve, e
-// dice se il lavoro è stato passato al nuovo processo.
-//
-// Le condizioni sono tre, e ognuna esclude un caso in cui l'elevazione
-// automatica farebbe danno:
-//
-//   - solo se non siamo già elevati, altrimenti si rilancerebbe all'infinito;
-//   - solo con doppio clic. Da un terminale il processo elevato aprirebbe una
-//     finestra tutta sua, e nel terminale d'origine non comparirebbe più
-//     nulla: output perso, codice di uscita perso, script rotti. Chi lavora
-//     da terminale sa già aprirlo come amministratore;
-//   - mai in modalità JSON, che serve agli script: una finestra di richiesta
-//     privilegi in mezzo a una raccolta automatica la blocca e basta.
-//
-// Se l'utente rifiuta la richiesta non si insiste e non ci si ferma: il
-// programma prosegue con quel che riesce a leggere e lo dichiara apertamente
-// nel referto, e il menu gli offre di riprovare quando vuole. Una diagnosi
-// parziale vale più di nessuna diagnosi, purché sia dichiarata parziale.
-func chiediPrivilegi(disattivato, modalitaJSON bool, l i18n.Lingua) bool {
-	if disattivato || modalitaJSON {
-		return false
+// Redacted exports omit precise timestamps even in their generated names.
+func redactedFilename(prefix, extension string) string {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return prefix + "redacted" + extension
 	}
-	if elevate.Elevato() || !report.LanciatoDaEsploraRisorse() {
-		return false
-	}
-
-	eseguibile, err := os.Executable()
-	if err != nil {
-		return false
-	}
-
-	fmt.Printf("\n  %s\n", l.S("Requesting administrator privileges...",
-		"Richiesta dei privilegi di amministratore..."))
-	fmt.Printf("  %s\n", l.S("They are needed to read the health of SATA and USB drives.",
-		"Servono per leggere la salute dei dischi SATA e USB."))
-
-	return elevate.Richiedi(eseguibile, os.Args[1:])
+	return fmt.Sprintf("%s%x%s", prefix, token, extension)
 }
 
 // ciclaDalVivo tiene il programma acceso e ridisegna lo stato a intervalli.
@@ -422,7 +496,7 @@ func chiediPrivilegi(disattivato, modalitaJSON bool, l i18n.Lingua) bool {
 // motivo per cui non serve un server locale — il file su disco è già il canale
 // di comunicazione fra i due.
 func ciclaDalVivo(stampante report.Printer, snap *model.Snapshot, ridisegna bool,
-	intervallo time.Duration, percorsoHTML string, opts report.HTMLOptions) int {
+	intervallo time.Duration, percorsoHTML string, opts report.HTMLOptions, redacted bool) int {
 
 	l := stampante.Lang
 	ripristina := report.PrepareLive(stampante.W, ridisegna)
@@ -447,8 +521,9 @@ func ciclaDalVivo(stampante report.Printer, snap *model.Snapshot, ridisegna bool
 	}
 
 	for {
-		findings := rules.Run(*snap, l)
-		stampante.PrintLive(*snap, findings, report.LiveOptions{
+		view := snapshotForOutput(*snap, redacted)
+		findings := rules.Run(view, l)
+		stampante.PrintLive(view, findings, report.LiveOptions{
 			Intervallo: intervallo,
 			Elevato:    snap.Elevated,
 			Ridisegna:  ridisegna,
@@ -457,7 +532,7 @@ func ciclaDalVivo(stampante report.Printer, snap *model.Snapshot, ridisegna bool
 		if percorsoHTML != "" {
 			// Un referto non scritto non deve fermare il ciclo: la vista a
 			// terminale continua a funzionare, ed è quella che si sta guardando.
-			if err := report.WriteHTMLLive(percorsoHTML, l, *snap, findings, opts, intervallo); err != nil {
+			if err := report.WriteHTMLLive(percorsoHTML, l, view, findings, opts, intervallo); err != nil {
 				fmt.Fprintln(stampante.W, l.S("HTML report not updated:", "Referto HTML non aggiornato:"), err)
 			}
 		}
@@ -468,14 +543,16 @@ func ciclaDalVivo(stampante report.Printer, snap *model.Snapshot, ridisegna bool
 			fmt.Fprintln(stampante.W)
 			// L'ultima pagina rimane consultabile senza ricaricarsi per sempre.
 			if percorsoHTML != "" {
-				if err := report.WriteHTMLLang(percorsoHTML, l, *snap, findings, opts); err != nil {
+				if err := report.WriteHTMLLang(percorsoHTML, l, view, findings, opts); err != nil {
 					fmt.Fprintln(stampante.W, l.S("HTML report not saved:", "Referto HTML non salvato:"), err)
 					return 3
 				}
 			}
 			return codiceEsito(findings)
 		case <-ticchettio.C:
-			_ = collect.RefreshContext(ctx, snap, activeProfile)
+			if err := collect.RefreshContext(ctx, snap, activeProfile); err == nil && ctx.Err() == nil {
+				snap.Time = time.Now()
+			}
 		}
 	}
 }

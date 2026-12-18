@@ -83,21 +83,29 @@ func TestNormalizePreservaDatiValidi(t *testing.T) {
 func TestNormalizeScartaUsuraDietroPonteUSB(t *testing.T) {
 	zero := 0
 	s := model.Snapshot{Disks: []model.Disk{{
-		Model: "SSD IN BOX", BusType: "USB", MediaType: "Unspecified",
+		Model: "SSD IN BOX", BusType: "USB", MediaType: "SSD",
 		WearPercent: &zero,
 		SMART: &model.SMARTData{Attributes: []model.SMARTAttribute{
 			{ID: 173, Raw: 6}, {ID: 174, Raw: 32},
 		}},
 	}}}
 
-	if !isFlash(s.Disks[0]) {
-		t.Fatal("gli attributi 173/174 esistono solo sulla memoria flash")
-	}
-
 	Normalize(&s)
 
 	if s.Disks[0].WearPercent != nil {
 		t.Errorf("usura %d accettata da un ponte USB, che non la conosce",
 			*s.Disks[0].WearPercent)
+	}
+}
+
+func TestNormalizeNonDeduceTipoDaAttributiProprietari(t *testing.T) {
+	wear := 33
+	s := model.Snapshot{Disks: []model.Disk{{
+		BusType: "SATA", MediaType: "Unspecified", WearPercent: &wear,
+		SMART: &model.SMARTData{Attributes: []model.SMARTAttribute{{ID: 173, Raw: 6}}},
+	}}}
+	Normalize(&s)
+	if s.Disks[0].WearPercent != nil {
+		t.Fatal("vendor-specific attribute was used to infer media type")
 	}
 }

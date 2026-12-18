@@ -4,6 +4,7 @@ package collect
 
 import (
 	"context"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -26,6 +27,9 @@ import (
 var (
 	procGetDiskFreeSpaceExW = kernel32Refresh.NewProc("GetDiskFreeSpaceExW")
 	procGetDriveTypeW       = kernel32Refresh.NewProc("GetDriveTypeW")
+	procGetLogicalDrives    = kernel32Refresh.NewProc("GetLogicalDrives")
+	procGetVolumeInfoW      = kernel32Refresh.NewProc("GetVolumeInformationW")
+	procGetVolumeNameW      = kernel32Refresh.NewProc("GetVolumeNameForVolumeMountPointW")
 	kernel32Refresh         = syscall.NewLazyDLL("kernel32.dll")
 )
 
@@ -45,123 +49,131 @@ func RefreshContext(ctx context.Context, s *model.Snapshot, p tuning.Profile) er
 	}
 	aggiornaSpazioLibero(ctx, s)
 
-	// Le due letture dirette dei dischi rifanno tutto il lavoro, ma sono
-	// chiamate di sistema che costano microsecondi: non vale la pena
-	// distinguere quali campi siano cambiati.
+	// Reuse the initial inventory and refresh only native measurements.
 	hdd := false
 	for _, d := range s.Disks {
 		if d.IsSystemDisk && (d.MediaType == "HDD" || d.MediaType == "Unspecified") {
 			hdd = true
 		}
 	}
-	current, _ := tuning.Select(platform.Detect(), p.Name, p.Workers)
-	parallel(ctx, len(s.Disks), current.DiskWorkers(len(s.Disks), hdd), func(i int) {
+	parallel(ctx, len(s.Disks), p.DiskWorkers(len(s.Disks), hdd), func(i int) {
 		d := &s.Disks[i]
-		d.ReadError = ""
-		if d.BusType == "NVMe" {
-			if h, err := readNVMeHealth(d.DeviceID); err == nil {
-				aggiornaDaNVMe(d, h)
-			} else {
-				d.ReadError = "unavailable"
-			}
-			return
-		}
-		sm, err := readSMART(d.DeviceID)
-		if err != nil {
-			sm, err = readSMARTViaSAT(d.DeviceID)
-		}
-		if err == nil {
-			aggiornaDaSMART(d, sm)
-		} else {
-			d.ReadError = "unavailable"
-		}
+		applyDiskHealth(d, probeDiskHealth(ctx, *d), true)
 	})
 
 	Normalize(s)
 	return ctx.Err()
 }
 
-// aggiornaDaNVMe sovrascrive, mentre enrichNVMe riempiva solo i campi vuoti.
-//
-// La differenza è voluta. In fase di raccolta il dubbio è "questo dato lo
-// abbiamo già da Windows?", e non si sovrascrive per non perdere informazioni.
-// In fase di aggiornamento il dubbio non esiste: il valore appena letto dal
-// disco è quello di adesso, e quello vecchio è, per definizione, vecchio.
-func aggiornaDaNVMe(d *model.Disk, h *model.NVMeHealth) {
-	d.NVMe = h
-	if h.CompositeTempC > 0 {
-		t := h.CompositeTempC
-		d.TemperatureC = &t
-	}
-	if h.PowerOnHours > 0 {
-		v := h.PowerOnHours
-		d.PowerOnHours = &v
-	}
-	u := h.PercentageUsedPct
-	d.WearPercent = &u
-}
-
-func aggiornaDaSMART(d *model.Disk, s *model.SMARTData) {
-	d.SMART = s
-	if t, ok := temperaturaDaSMART(*s); ok {
-		d.TemperatureC = &t
-	}
-	if v, ok := s.Raw(model.SMARTPowerOnHours); ok && v > 0 {
-		d.PowerOnHours = &v
-	}
-	if v, ok := s.Raw(model.SMARTStartStopCount); ok && v > 0 {
-		d.StartStopCycles = &v
+func captureVolumeIdentities(ctx context.Context, volumes []model.Volume) {
+	for i := range volumes {
+		if ctx.Err() != nil {
+			return
+		}
+		v := &volumes[i]
+		if v.ProbeIdentity == "" {
+			v.ProbeIdentity = localVolumeIdentity(localVolumeRoot(v.DriveLetter))
+		}
 	}
 }
 
-// aggiornaSpazioLibero chiede a Windows quanto spazio resta su ogni volume.
-//
-// È l'unico dato di questo ciclo che cambia da un secondo all'altro per opera
-// dell'utente, ed è anche il più economico da leggere: una chiamata per
-// volume, senza processi da avviare né dispositivi da aprire.
 func aggiornaSpazioLibero(ctx context.Context, s *model.Snapshot) {
 	for i := range s.Volumes {
 		if ctx.Err() != nil {
 			return
 		}
 		v := &s.Volumes[i]
-		v.ReadError = ""
-		if v.DriveLetter == "" {
+		path := localVolumeRoot(v.DriveLetter)
+		identity := localVolumeIdentity(path)
+		if !checkVolumeIdentity(v, identity) {
 			continue
 		}
-		if len(v.DriveLetter) != 1 || !((v.DriveLetter[0] >= 'A' && v.DriveLetter[0] <= 'Z') || (v.DriveLetter[0] >= 'a' && v.DriveLetter[0] <= 'z')) {
+		// Query the volume by its mount identity while still verifying that
+		// the drive letter points there when we publish the measurements.
+		target, _ := syscall.UTF16PtrFromString(identity)
+		total, free, ok := volumeSpace(target)
+		if !checkVolumeIdentity(v, localVolumeIdentity(path)) {
+			continue
+		}
+		if !ok {
 			v.ReadError = "unavailable"
 			continue
 		}
-		percorso, err := syscall.UTF16PtrFromString(v.DriveLetter + `:\`)
-		if err != nil {
-			continue
-		}
-		typeID, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(percorso)))
-		if typeID != 2 && typeID != 3 {
-			v.ReadError = "unavailable"
-			continue
-		}
-
-		// Il primo valore è lo spazio disponibile all'utente corrente, che su
-		// un volume con quote impostate è minore di quello libero in assoluto.
-		// A noi serve il secondo e il terzo: quanto è grande il volume e
-		// quanto ne resta davvero.
-		var disponibileUtente, totale, libero uint64
-		r, _, _ := procGetDiskFreeSpaceExW.Call(
-			uintptr(unsafe.Pointer(percorso)),
-			uintptr(unsafe.Pointer(&disponibileUtente)),
-			uintptr(unsafe.Pointer(&totale)),
-			uintptr(unsafe.Pointer(&libero)),
-		)
-		if r == 0 || totale == 0 {
-			v.ReadError = "unavailable"
-			// Volume rimosso o non pronto: si lasciano i valori precedenti
-			// invece di azzerarli, altrimenti le regole sullo spazio
-			// segnalerebbero un disco pieno che non esiste più.
-			continue
-		}
-		v.SizeBytes = totale
-		v.FreeBytes = libero
+		v.SizeBytes = total
+		v.FreeBytes = free
 	}
+}
+
+func checkVolumeIdentity(v *model.Volume, current string) bool {
+	if current == "" || v.ProbeIdentity == "" {
+		v.ReadError = "unavailable"
+		return false
+	}
+	if !strings.EqualFold(current, v.ProbeIdentity) {
+		v.ReadError = "stale"
+		v.SizeBytes, v.FreeBytes = 0, 0
+		v.FileSystem, v.HealthStatus, v.OperationalStatus = "", "", ""
+		return false
+	}
+	v.ReadError = ""
+	return true
+}
+
+func localVolumeIdentity(path *uint16) string {
+	if path == nil {
+		return ""
+	}
+	var name [64]uint16
+	result, _, _ := procGetVolumeNameW.Call(uintptr(unsafe.Pointer(path)),
+		uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)))
+	if result == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(name[:])
+}
+
+func localVolumeRoot(letter string) *uint16 {
+	if len(letter) != 1 || !((letter[0] >= 'A' && letter[0] <= 'Z') || (letter[0] >= 'a' && letter[0] <= 'z')) {
+		return nil
+	}
+	path, _ := syscall.UTF16PtrFromString(letter + `:\`)
+	typeID, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(path)))
+	if typeID != 2 && typeID != 3 { // DRIVE_REMOVABLE or DRIVE_FIXED, never network drives
+		return nil
+	}
+	return path
+}
+
+func volumeSpace(path *uint16) (total, free uint64, ok bool) {
+	if path == nil {
+		return 0, 0, false
+	}
+	// Both values use the caller's effective quota. Mixing OS-wide free
+	// bytes with the caller's effective total can produce over 100% free.
+	r, _, _ := procGetDiskFreeSpaceExW.Call(uintptr(unsafe.Pointer(path)),
+		uintptr(unsafe.Pointer(&free)), uintptr(unsafe.Pointer(&total)), 0)
+	return total, free, r != 0 && total != 0 && free <= total
+}
+
+func nativeVolumeInventory(ctx context.Context) []model.Volume {
+	mask, _, _ := procGetLogicalDrives.Call()
+	var volumes []model.Volume
+	for i := 0; i < 26 && ctx.Err() == nil; i++ {
+		if mask&(1<<i) == 0 {
+			continue
+		}
+		letter := string(rune('A' + i))
+		path := localVolumeRoot(letter)
+		identity := localVolumeIdentity(path)
+		total, free, ok := volumeSpace(path)
+		if !ok {
+			continue
+		}
+		var fileSystem [32]uint16
+		procGetVolumeInfoW.Call(uintptr(unsafe.Pointer(path)), 0, 0, 0, 0, 0,
+			uintptr(unsafe.Pointer(&fileSystem[0])), uintptr(len(fileSystem)))
+		volumes = append(volumes, model.Volume{DriveLetter: letter, SizeBytes: total,
+			FreeBytes: free, FileSystem: syscall.UTF16ToString(fileSystem[:]), ProbeIdentity: identity})
+	}
+	return volumes
 }

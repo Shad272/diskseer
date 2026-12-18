@@ -16,3 +16,6 @@ referto*.html
 admin-report.txt
 smart-probe.txt
 diskseer-data*.json
+
+# Local engineering logs and baseline
+.diskseer-work/

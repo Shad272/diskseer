@@ -216,7 +216,7 @@ func (p Printer) liveDischi(b *strings.Builder, snap model.Snapshot) {
 			ore = fmt.Sprintf("%*d", colOre, *d.PowerOnHours)
 		}
 
-		capacita := fmt.Sprintf("%.1f GB", float64(d.SizeBytes)/(1024*1024*1024))
+		capacita := capacity(d.SizeBytes)
 
 		fmt.Fprintf(b, "  %s%s %s %s %*s  %s  %s  %s\n",
 			segno, padCells(tipo, colTipo), padCells(d.BusType, colBus),
@@ -246,19 +246,11 @@ func troncaColonna(s string, n int) string {
 func (p Printer) saluteDisco(d model.Disk) string {
 	l := p.Lang
 	stato, sev := statoDisco(d, l)
-	if sev >= rules.SevWarn || d.ReadError != "" {
+	if sev >= rules.SevInfo {
 		return p.c(p.sevColor(sev), stato)
 	}
 	if d.WearPercent != nil {
-		v := *d.WearPercent
-		colore := green
-		switch {
-		case v >= 90:
-			colore = red
-		case v >= 80:
-			colore = yellow
-		}
-		return p.c(colore, l.F("wear %d%%", "usura %d%%", v))
+		return l.F("wear %d%%", "usura %d%%", *d.WearPercent)
 	}
 	return p.c(p.sevColor(sev), stato)
 }
@@ -268,6 +260,10 @@ func (p Printer) liveVolumi(b *strings.Builder, snap model.Snapshot) {
 	fmt.Fprintf(b, "\n  %s\n", p.c(bold, l.S("VOLUMES", "VOLUMI")))
 
 	for _, v := range snap.Volumes {
+		if v.ReadError != "" || v.SizeBytes == 0 || v.FreeBytes > v.SizeBytes {
+			fmt.Fprintf(b, "    %s:  %-6s %s\n", v.DriveLetter, v.FileSystem, p.c(yellow, l.S("Free space unavailable", "Spazio libero non disponibile")))
+			continue
+		}
 		libero := v.FreePercent()
 		colore := green
 		switch {
@@ -281,15 +277,12 @@ func (p Printer) liveVolumi(b *strings.Builder, snap model.Snapshot) {
 		if v.OperationalStatus != "" && v.OperationalStatus != "OK" {
 			nota = "  " + p.c(yellow, v.OperationalStatus)
 		}
-		if v.ReadError != "" {
-			nota += "  " + p.c(yellow, l.S("not refreshed", "non aggiornato"))
-		}
 
 		fmt.Fprintf(b, "    %s:  %-6s %s %s %s%s\n",
 			v.DriveLetter, v.FileSystem,
 			p.barra(100-libero, colore),
 			p.c(colore, fmt.Sprintf("%5.1f%% %s", libero, l.S("free", "liberi"))),
-			p.c(dim, fmt.Sprintf("%8.1f GB", float64(v.FreeBytes)/(1024*1024*1024))),
+			p.c(dim, fmt.Sprintf("%8.1f GiB", float64(v.FreeBytes)/(1024*1024*1024))),
 			nota)
 	}
 }

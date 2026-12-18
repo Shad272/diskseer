@@ -1,17 +1,18 @@
 // Package model contiene i tipi condivisi fra raccolta dati e motore di regole.
 //
 // Regola di progetto: ogni valore che il sistema può non fornire è un
-// puntatore. "Dato assente" e "dato pari a zero" sono cose diverse: un disco
-// con 0 errori è sano, un disco di cui non conosciamo gli errori non lo
-// sappiamo. Confonderli è il modo più rapido per dare una diagnosi falsa.
+// puntatore. Un contatore a zero descrive soltanto la misura raccolta.
 package model
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
 type Snapshot struct {
+	SchemaVersion   int       `json:"schemaVersion,omitempty"`
+	Redacted        bool      `json:"redacted,omitempty"`
 	CollectionNotes []string  `json:"collectionNotes,omitempty"`
 	Time            time.Time `json:"time"`
 	Elevated        bool      `json:"elevated"`
@@ -21,6 +22,22 @@ type Snapshot struct {
 	Battery         *Battery  `json:"battery,omitempty"`
 	Thermals        []Thermal `json:"thermals,omitempty"`
 }
+
+const SnapshotSchema = 2
+
+// HealthAvailability describes acquisition of the direct device telemetry.
+// An empty value represents a snapshot from an older version.
+type HealthAvailability string
+
+const (
+	HealthAvailable       HealthAvailability = "available"
+	HealthUnsupported     HealthAvailability = "unsupported"
+	HealthAccessDenied    HealthAvailability = "access_denied"
+	HealthInvalidResponse HealthAvailability = "invalid_response"
+	HealthTemporaryError  HealthAvailability = "temporary_error"
+	HealthUnavailable     HealthAvailability = "unavailable"
+	HealthStale           HealthAvailability = "stale"
+)
 
 type System struct {
 	Manufacturer string    `json:"manufacturer"`
@@ -36,14 +53,17 @@ type System struct {
 }
 
 type Disk struct {
-	ReadError    string `json:"readError,omitempty"`
-	DeviceID     string `json:"deviceId"`
-	Model        string `json:"model"`
-	MediaType    string `json:"mediaType"` // HDD, SSD, Unspecified
-	BusType      string `json:"busType"`   // SATA, NVMe, USB
-	HealthStatus string `json:"healthStatus"`
-	SizeBytes    uint64 `json:"sizeBytes"`
-	IsSystemDisk bool   `json:"isSystemDisk"`
+	ProbeIdentity      [16]byte           `json:"-"` // In-memory continuity check for live device handles.
+	HealthAvailability HealthAvailability `json:"healthAvailability,omitempty"`
+	HealthSource       string             `json:"healthSource,omitempty"`
+	ReadError          string             `json:"readError,omitempty"`
+	DeviceID           string             `json:"deviceId"`
+	Model              string             `json:"model"`
+	MediaType          string             `json:"mediaType"` // HDD, SSD, Unspecified
+	BusType            string             `json:"busType"`   // SATA, NVMe, USB
+	HealthStatus       string             `json:"healthStatus"`
+	SizeBytes          uint64             `json:"sizeBytes"`
+	IsSystemDisk       bool               `json:"isSystemDisk"`
 
 	// Contatori di affidabilità: richiedono privilegi di amministratore.
 	// Restano nil quando il tool gira senza elevazione.
@@ -65,10 +85,11 @@ type Disk struct {
 }
 
 type Volume struct {
-	ReadError    string `json:"readError,omitempty"`
-	DriveLetter  string `json:"driveLetter"`
-	FileSystem   string `json:"fileSystem"`
-	HealthStatus string `json:"healthStatus"`
+	ProbeIdentity string `json:"-"` // Local mount continuity check. Never a snapshot identifier.
+	ReadError     string `json:"readError,omitempty"`
+	DriveLetter   string `json:"driveLetter"`
+	FileSystem    string `json:"fileSystem"`
+	HealthStatus  string `json:"healthStatus"`
 	// OperationalStatus dice *quale* riparazione serve: e' la differenza fra
 	// segnalare un problema e saper dire cosa farci.
 	OperationalStatus string `json:"operationalStatus,omitempty"`
@@ -112,19 +133,18 @@ type Thermal struct {
 // né ore di accensione né contatori di errore: proprio i due dati che dicono
 // se un disco sta morendo. Questa struttura li recupera alla fonte.
 //
-// Lo standard NVMe definisce molti di questi contatori a 128 bit. Nella
-// pratica nessun disco arriva lontanamente a saturare 64 bit, quindi teniamo
-// solo la metà bassa: l'alternativa sarebbe portarsi dietro un tipo a 128 bit
-// per un caso che non si verifica.
+// Counters exceeding the JSON model's uint64 range are saturated and marked
+// in SaturatedCounters. Such a value must not be used to calculate a delta.
 type NVMeHealth struct {
-	// CriticalWarning è una maschera di bit: ogni bit acceso è un guasto che
-	// il disco sta dichiarando da solo. Vedi i metodi qui sotto.
+	SaturatedCounters []string `json:"saturatedCounters,omitempty"`
+	// CriticalWarning contains the active conditions reported by the controller.
 	CriticalWarning uint8 `json:"criticalWarning"`
 
-	CompositeTempC          int `json:"compositeTempC"`
-	AvailableSparePct       int `json:"availableSparePct"`
-	AvailableSpareThreshPct int `json:"availableSpareThresholdPct"`
-	PercentageUsedPct       int `json:"percentageUsedPct"`
+	CompositeTempC          int  `json:"compositeTempC"`
+	CompositeTempReported   bool `json:"compositeTempReported,omitempty"`
+	AvailableSparePct       int  `json:"availableSparePct"`
+	AvailableSpareThreshPct int  `json:"availableSpareThresholdPct"`
+	PercentageUsedPct       int  `json:"percentageUsedPct"`
 
 	DataUnitsRead    uint64 `json:"dataUnitsRead"`
 	DataUnitsWritten uint64 `json:"dataUnitsWritten"`
@@ -132,15 +152,11 @@ type NVMeHealth struct {
 	PowerOnHours     uint64 `json:"powerOnHours"`
 	UnsafeShutdowns  uint64 `json:"unsafeShutdowns"`
 
-	// MediaErrors sono errori di integrità che il disco non ha potuto
-	// correggere: è il contatore che su SATA chiamiamo "errori non corretti",
-	// ed è il segnale più forte che un disco sta cedendo.
+	// MediaErrors counts unrecovered integrity errors over the controller's life.
 	MediaErrors     uint64 `json:"mediaErrors"`
 	ErrorLogEntries uint64 `json:"errorLogEntries"`
 
-	// Minuti passati sopra la soglia di allarme termico. Un valore diverso da
-	// zero è la prova che il disco ha ridotto le prestazioni per surriscaldamento,
-	// anche se adesso è freddo.
+	// Time above the reported temperature thresholds, in minutes.
 	WarningTempTimeMin  uint32 `json:"warningTempTimeMinutes"`
 	CriticalTempTimeMin uint32 `json:"criticalTempTimeMinutes"`
 }
@@ -174,9 +190,7 @@ func (h NVMeHealth) TerabyteScritti() float64 {
 //
 // A differenza degli NVMe, dove ogni contatore sta in una posizione fissa
 // definita dallo standard, i dischi SATA espongono una lista di attributi
-// numerati. Il significato del numero è standardizzato di fatto ma non di
-// diritto: 197 è "settori in attesa di rimappatura" su qualunque disco in
-// circolazione, ma nessun documento obbliga il costruttore a rispettarlo.
+// numerati. Il significato dei valori e dell'identificativo dipende dal modello.
 type SMARTAttribute struct {
 	ID   uint8  `json:"id"`
 	Name string `json:"name"`
@@ -187,8 +201,7 @@ type SMARTAttribute struct {
 	Current uint8 `json:"current"`
 	Worst   uint8 `json:"worst"`
 
-	// Raw è il conteggio vero: quanti settori, quante ore, quanti errori.
-	// È questo che serve a diagnosticare, non il valore normalizzato.
+	// Raw contiene il valore fornito dal firmware, con codifica del produttore.
 	Raw uint64 `json:"raw"`
 }
 
@@ -235,42 +248,71 @@ const (
 	SMARTCRCErrors          = 199 // errori di trasmissione sul cavo
 )
 
-// Anonimizza sostituisce i dati che identificano una macchina, lasciando
-// intatto tutto ciò che serve alla diagnosi.
-//
-// Serve per condividere un caso senza condividere il cliente. Un campione
-// catturato in assistenza contiene marca, modello, processore e orari di
-// accensione del computer di qualcun altro: sono suoi, non tuoi, e non hanno
-// niente a che fare con il guasto che si sta studiando.
-//
-// Cosa resta: ore di funzionamento, settori difettosi, temperature, errori,
-// spazio sui volumi. Cioè tutto quello su cui le regole ragionano. Un campione
-// anonimizzato produce esattamente gli stessi verdetti dell'originale — se
-// così non fosse, vorrebbe dire che le regole stanno guardando la cosa
-// sbagliata.
-//
-// L'orario viene azzerato anche per un secondo motivo: un campione senza
-// orario produce sempre lo stesso risultato, e un materiale di collaudo che
-// cambia da solo col passare del tempo non serve a collaudare niente.
+// Anonimizza removes identifying text and precise timestamps. The remaining
+// measurements and inventory can still be used to fingerprint a system.
 func (s *Snapshot) Anonimizza() {
+	s.Redacted = true
 	s.Time = time.Time{}
+	if len(s.CollectionNotes) > 0 {
+		s.CollectionNotes = []string{"partial_inventory"}
+	}
 
 	s.System.Manufacturer = "ANONIMO"
 	s.System.Model = "MACCHINA ANONIMA"
 	s.System.CPU = fmt.Sprintf("CPU %d core / %d thread", s.System.Cores, s.System.Threads)
 	s.System.LastBoot = time.Time{}
+	s.System.OS = ""
+	s.System.OSVersion = ""
+	s.System.Chassis = known(s.System.Chassis, "Desktop", "Laptop", "Tablet", "Server", "Unknown")
 
 	for i := range s.Disks {
 		d := &s.Disks[i]
-		tipo := d.MediaType
-		if tipo == "" || tipo == "Unspecified" {
-			tipo = "DISCO"
+		d.ProbeIdentity = [16]byte{}
+		d.DeviceID = fmt.Sprint(i)
+		d.MediaType = known(d.MediaType, "HDD", "SSD", "SCM", "Unspecified")
+		d.BusType = known(d.BusType, "SATA", "ATA", "NVMe", "USB", "SCSI", "SAS", "RAID", "Spaces", "Virtual", "SD", "MMC", "iSCSI", "File Backed Virtual", "Unknown")
+		d.HealthStatus = known(d.HealthStatus, "Healthy", "Warning", "Unhealthy", "Unknown")
+		if d.HealthSource != "" && known(d.HealthSource, "nvme", "ata_smart", "sat_smart") == "" {
+			d.HealthSource = ""
+			d.HealthAvailability = HealthInvalidResponse
 		}
-		bus := d.BusType
-		if bus == "" {
-			bus = "?"
+		availability := d.HealthAvailability
+		d.HealthAvailability = HealthAvailability(known(string(d.HealthAvailability), string(HealthAvailable),
+			string(HealthUnsupported), string(HealthAccessDenied), string(HealthInvalidResponse),
+			string(HealthTemporaryError), string(HealthUnavailable), string(HealthStale)))
+		if availability != "" && d.HealthAvailability == "" {
+			d.HealthAvailability = HealthInvalidResponse
 		}
-		d.Model = fmt.Sprintf("%s %s #%s", tipo, bus, d.DeviceID)
+		d.ReadError = redactedError(d.ReadError)
+		d.Model = fmt.Sprintf("%s %s #%d", d.MediaType, d.BusType, i)
+		if d.SMART != nil {
+			attrs := append([]SMARTAttribute(nil), d.SMART.Attributes...)
+			for j := range attrs {
+				attrs[j].Name = fmt.Sprintf("SMART %d", attrs[j].ID)
+			}
+			d.SMART = &SMARTData{Attributes: attrs}
+		}
+		if d.NVMe != nil {
+			nvme := *d.NVMe
+			nvme.SaturatedCounters = nil
+			for _, name := range d.NVMe.SaturatedCounters {
+				if known(name, "dataUnitsRead", "dataUnitsWritten", "powerCycles", "powerOnHours", "unsafeShutdowns", "mediaErrors", "errorLogEntries") != "" {
+					nvme.SaturatedCounters = append(nvme.SaturatedCounters, name)
+				}
+			}
+			d.NVMe = &nvme
+		}
+	}
+	for i := range s.Volumes {
+		v := &s.Volumes[i]
+		v.ProbeIdentity = ""
+		if len(v.DriveLetter) != 1 || v.DriveLetter[0] < 'A' || v.DriveLetter[0] > 'Z' {
+			v.DriveLetter = ""
+		}
+		v.FileSystem = known(v.FileSystem, "NTFS", "FAT", "FAT32", "exFAT", "ReFS", "UDF", "RAW", "Unknown")
+		v.HealthStatus = safeVolumeStatus(v.HealthStatus)
+		v.OperationalStatus = safeVolumeStatus(v.OperationalStatus)
+		v.ReadError = redactedError(v.ReadError)
 	}
 
 	if s.Battery != nil {
@@ -279,6 +321,37 @@ func (s *Snapshot) Anonimizza() {
 	for i := range s.Thermals {
 		s.Thermals[i].Name = fmt.Sprintf("ZONA TERMICA %d", i+1)
 	}
+}
+
+// A provider can return several statuses. Keep individual recognized warnings
+// even if a different token contains private or vendor-specific text.
+func safeVolumeStatus(value string) string {
+	var result []string
+	for _, status := range strings.Split(value, ",") {
+		for _, allowed := range []string{"Healthy", "Warning", "Unhealthy", "Unknown", "OK", "Spot Fix Needed", "Full Repair Needed", "Scan Needed", "In Service"} {
+			if strings.EqualFold(strings.TrimSpace(status), allowed) {
+				result = append(result, allowed)
+				break
+			}
+		}
+	}
+	return strings.Join(result, ", ")
+}
+
+func known(value string, allowed ...string) string {
+	for _, candidate := range allowed {
+		if value == candidate {
+			return value
+		}
+	}
+	return ""
+}
+
+func redactedError(value string) string {
+	if value != "" {
+		return "unavailable"
+	}
+	return ""
 }
 
 // Clona restituisce una copia su cui si può scrivere senza toccare l'originale.

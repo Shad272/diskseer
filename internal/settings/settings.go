@@ -14,6 +14,8 @@ package settings
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -102,6 +104,8 @@ func Percorso() (string, error) {
 	return filepath.Join(dir, "diskseer", "settings.json"), nil
 }
 
+const maxConfigSize = 64 << 10
+
 // Carica legge le impostazioni e non fallisce mai.
 //
 // Un file mancante, illeggibile o scritto male non deve impedire una diagnosi:
@@ -114,8 +118,17 @@ func Carica() Config {
 	if err != nil {
 		return c
 	}
-	raw, err := os.ReadFile(percorso)
+	path, err := safefile.LocalPath(percorso)
 	if err != nil {
+		return c
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return c
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxConfigSize+1))
+	if err != nil || len(raw) > maxConfigSize {
 		return c
 	}
 
@@ -137,12 +150,18 @@ func (c Config) Salva() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if _, err := safefile.LocalPath(percorso); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(percorso), 0o700); err != nil {
 		return "", err
 	}
 	raw, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return "", err
+	}
+	if len(raw)+1 > maxConfigSize {
+		return "", errors.New("settings exceed 64 KiB")
 	}
 	if err := safefile.Write(percorso, append(raw, '\n')); err != nil {
 		return "", err

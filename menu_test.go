@@ -27,12 +27,16 @@ func TestAnonymousSessionProtectsNewCollectionBeforeRendering(t *testing.T) {
 			Disks:  []model.Disk{{Model: "PRIVATE-DRIVE", HealthStatus: "Unhealthy"}},
 		}
 		s.ricalcola()
-		s.stampante().Print(s.snap, s.findings)
+		s.stampante().Print(snapshotForOutput(s.snap, s.anonima), s.findings)
+		mostraDettagli(s)
 		if strings.Contains(screen.String(), "PRIVATE-") {
 			t.Fatal("newly collected identity leaked through the report or findings")
 		}
 		if len(s.findings) == 0 {
 			t.Fatal("anonymisation removed diagnostic findings")
+		}
+		if s.snap.Disks[0].Model != "PRIVATE-DRIVE" {
+			t.Fatal("redaction modified the inventory used for live collection")
 		}
 	}
 }

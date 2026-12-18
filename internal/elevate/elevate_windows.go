@@ -13,11 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
-)
 
-var (
-	shell32           = syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteW = shell32.NewProc("ShellExecuteW")
+	"github.com/shad272/diskseer/internal/platform"
 )
 
 // tokenElevation è l'informazione da chiedere al sistema per sapere se il
@@ -61,6 +58,14 @@ func Elevato() bool {
 // invece di interrompersi, perché una diagnosi incompleta vale comunque più di
 // nessuna diagnosi — a patto di dichiarare che è incompleta.
 func Richiedi(eseguibile string, argomenti []string) bool {
+	library := platform.SystemExecutable("shell32.dll")
+	if library == "" {
+		return false
+	}
+	procShellExecuteW := syscall.NewLazyDLL(library).NewProc("ShellExecuteW")
+	if err := procShellExecuteW.Find(); err != nil {
+		return false
+	}
 	verbo, err := syscall.UTF16PtrFromString("runas")
 	if err != nil {
 		return false

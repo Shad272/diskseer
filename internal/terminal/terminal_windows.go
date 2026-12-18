@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/shad272/diskseer/internal/platform"
+	"github.com/shad272/diskseer/internal/safefile"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,7 +64,8 @@ func Discover(c platform.Capabilities) []Candidate {
 func DiscoverDetailed(c platform.Capabilities) ([]Candidate, []string) {
 	var found []Candidate
 	var notes []string
-	for _, kind := range []string{"wt", "pwsh", "powershell", "cmd"} {
+	// Built-in shells below always come from the Windows system directory.
+	for _, kind := range []string{"wt", "pwsh"} {
 		if kind == "wt" && !c.CanUseTerminal() || kind == "pwsh" && c.Major < 10 {
 			continue
 		}
@@ -143,6 +145,12 @@ func launch(candidates []Candidate, args []string, own bool, log func(string), h
 func launchExecutable(exe string, candidates []Candidate, args []string, own bool, log func(string), hidden bool) (bool, int) {
 	cwd, err := os.Getwd()
 	if err != nil {
+		return false, 0
+	}
+	if _, err := safefile.LocalPath(filepath.Join(cwd, "diskseer.cwd")); err != nil {
+		return false, 0
+	}
+	if _, err := safefile.LocalPath(filepath.Join(os.TempDir(), "diskseer.tmp")); err != nil {
 		return false, 0
 	}
 	raw, err := json.Marshal(payload{args, cwd})

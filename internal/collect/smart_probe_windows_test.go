@@ -3,7 +3,9 @@
 package collect
 
 import (
+	"context"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/shad272/diskseer/internal/model"
@@ -28,22 +30,29 @@ func TestProbeSMART(t *testing.T) {
 	}
 	vie := []struct {
 		nome string
-		fn   func(string) (*model.SMARTData, error)
+		fn   func(syscall.Handle, string) (*model.SMARTData, error)
 	}{
-		{"ATA diretto", readSMART},
-		{"SAT (ponte USB)", readSMARTViaSAT},
+		{"ATA diretto", leggiAttributiSMART},
+		{"SAT (ponte USB)", func(h syscall.Handle, _ string) (*model.SMARTData, error) {
+			return readSMARTOnSAT(context.Background(), h)
+		}},
 	}
 
 	for _, d := range snap.Disks {
 		t.Logf("=== disco %s: %s [%s] ===", d.DeviceID, d.Model, d.BusType)
 		for _, via := range vie {
-			s, err := via.fn(d.DeviceID)
+			var data *model.SMARTData
+			err := withDevice(d.DeviceID, passThroughAccess, func(h syscall.Handle) error {
+				var probeErr error
+				data, probeErr = via.fn(h, d.DeviceID)
+				return probeErr
+			})
 			if err != nil {
 				t.Logf("  %-16s FALLITO: %v", via.nome, err)
 				continue
 			}
-			t.Logf("  %-16s OK: %d attributi", via.nome, len(s.Attributes))
-			for _, a := range s.Attributes {
+			t.Logf("  %-16s OK: %d attributi", via.nome, len(data.Attributes))
+			for _, a := range data.Attributes {
 				t.Logf("      %3d  %-42s cur=%3d worst=%3d raw=%d",
 					a.ID, a.Name, a.Current, a.Worst, a.Raw)
 			}

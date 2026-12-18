@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/shad272/diskseer/internal/i18n"
 	"github.com/shad272/diskseer/internal/platform"
 	"github.com/shad272/diskseer/internal/report"
+	"github.com/shad272/diskseer/internal/safefile"
 	"github.com/shad272/diskseer/internal/settings"
 	"github.com/shad272/diskseer/internal/tuning"
 )
@@ -366,6 +368,12 @@ func (s *sessione) cambiaCartella() {
 
 	// Si controlla adesso, non al momento di scrivere il referto: un errore di
 	// battitura scoperto qui costa una riga, scoperto dopo costa una diagnosi.
+	testPath, err := safefile.LocalPath(filepath.Join(risposta, "diskseer-report.html"))
+	if err != nil {
+		s.problema(l.S("Choose a local folder without redirects.", "Scegli una cartella locale senza reindirizzamenti."))
+		return
+	}
+	risposta = filepath.Dir(testPath)
 	info, err := os.Stat(risposta)
 	if err != nil || !info.IsDir() {
 		s.problema(l.F("The folder %q does not exist.", "La cartella %q non esiste.", risposta))

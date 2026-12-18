@@ -11,6 +11,10 @@ import (
 // crosses filesystems. In particular, live reports are not truncated in place
 // while a browser may be reading them.
 func Write(path string, data []byte) error {
+	path, err := LocalPath(path)
+	if err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".diskseer-*")
 	if err != nil {
 		return err

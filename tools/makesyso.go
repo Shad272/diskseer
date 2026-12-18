@@ -31,6 +31,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // Identificativi dei tipi di risorsa, fissati da Windows.
@@ -75,7 +76,18 @@ func main() {
 		esci(err)
 	}
 
-	syso, err := componiSyso(immagini)
+	var machine, relocation uint16
+	switch {
+	case strings.HasSuffix(os.Args[2], "_windows_386.syso"):
+		machine, relocation = 0x014c, 7 // IMAGE_REL_I386_DIR32NB
+	case strings.HasSuffix(os.Args[2], "_windows_arm64.syso"):
+		machine, relocation = 0xaa64, 2 // IMAGE_REL_ARM64_ADDR32NB
+	case strings.HasSuffix(os.Args[2], "_windows_amd64.syso"):
+		machine, relocation = 0x8664, 3 // IMAGE_REL_AMD64_ADDR32NB
+	default:
+		esci(fmt.Errorf("use an output name ending in _windows_{amd64,386,arm64}.syso"))
+	}
+	syso, err := componiSyso(immagini, machine, relocation)
 	if err != nil {
 		esci(err)
 	}
@@ -161,7 +173,7 @@ type risorsa struct {
 	dati       []byte
 }
 
-func componiSyso(immagini []immagine) ([]byte, error) {
+func componiSyso(immagini []immagine, machine, relocation uint16) ([]byte, error) {
 	risorse := make([]risorsa, 0, len(immagini)+1)
 	for i, im := range immagini {
 		risorse = append(risorse, risorsa{tipo: rtIcon, nome: uint32(i + 1), dati: im.dati})
@@ -178,7 +190,7 @@ func componiSyso(immagini []immagine) ([]byte, error) {
 	for _, p := range posizioniDati {
 		binary.Write(&reloc, binary.LittleEndian, uint32(p))
 		binary.Write(&reloc, binary.LittleEndian, uint32(0)) // simbolo .rsrc
-		binary.Write(&reloc, binary.LittleEndian, uint16(3)) // ADDR32NB
+		binary.Write(&reloc, binary.LittleEndian, relocation)
 	}
 
 	const dimIntestazioneCoff = 20
@@ -190,7 +202,7 @@ func componiSyso(immagini []immagine) ([]byte, error) {
 	var out bytes.Buffer
 
 	// Intestazione COFF.
-	binary.Write(&out, binary.LittleEndian, uint16(0x8664)) // macchina: x86-64
+	binary.Write(&out, binary.LittleEndian, machine)
 	binary.Write(&out, binary.LittleEndian, uint16(numeroSezioni))
 	binary.Write(&out, binary.LittleEndian, uint32(0)) // data: irrilevante, e lasciarla a zero rende il file riproducibile
 	binary.Write(&out, binary.LittleEndian, uint32(inizioSimboli))

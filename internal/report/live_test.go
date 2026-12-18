@@ -30,6 +30,7 @@ func dischiDiProva() model.Snapshot {
 			// troncato con un carattere che la grafica semplice allarga.
 			{Model: "SSD NVME DI PROVA CON UN NOME MOLTO LUNGO", BusType: "NVMe", MediaType: "SSD",
 				SizeBytes: 512110190592, HealthStatus: "Healthy", IsSystemDisk: true,
+				HealthAvailability: model.HealthAvailable, NVMe: &model.NVMeHealth{AvailableSparePct: 100, AvailableSpareThreshPct: 10, PercentageUsedPct: 1},
 				TemperatureC: puntInt(29), PowerOnHours: puntOre(1574), WearPercent: puntInt(1)},
 			// Un disco senza letture, per i trattini al posto dei numeri.
 			{Model: "Muto", BusType: "SATA", MediaType: "HDD",
@@ -81,7 +82,7 @@ func TestLaTabellaDeiDischiRestaIncolonnata(t *testing.T) {
 				switch {
 				case strings.Contains(r, "TEMP"):
 					intestazione = r
-				case strings.Contains(r, " GB"):
+				case strings.Contains(r, " GiB"):
 					dischi = append(dischi, r)
 				}
 			}
@@ -94,7 +95,7 @@ func TestLaTabellaDeiDischiRestaIncolonnata(t *testing.T) {
 
 			attesa := colonna(intestazione, l.S("HEALTH", "STATO"))
 			for _, r := range dischi {
-				stato := l.S("unverified", "non verificato")
+				stato := l.S("Unverified", "Non verificato")
 				if strings.Contains(r, l.S("wear", "usura")) {
 					stato = l.S("wear", "usura")
 				}

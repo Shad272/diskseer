@@ -18,8 +18,7 @@ func Normalize(s *model.Snapshot) {
 	for i := range s.Disks {
 		d := &s.Disks[i]
 
-		// Una temperatura massima registrata di 0 C non esiste: nessun disco
-		// in funzione è mai stato a zero gradi. È un contatore non fornito.
+		// The Windows reliability provider uses zero for an unavailable peak.
 		if d.TemperatureMaxC != nil && *d.TemperatureMaxC == 0 {
 			d.TemperatureMaxC = nil
 		}
@@ -45,23 +44,8 @@ func Normalize(s *model.Snapshot) {
 	}
 }
 
-// isFlash distingue i dischi a stato solido, gli unici per cui l'usura ha
-// senso. Il tipo dichiarato da Windows è inaffidabile sui box esterni, dove
-// arriva spesso come "Unspecified": in quel caso non si tira a indovinare.
+// Keep provider wear only when the transport or media type identifies flash.
+// Vendor-specific SMART IDs cannot establish media type.
 func isFlash(d model.Disk) bool {
-	if d.MediaType == "SSD" || d.BusType == "NVMe" {
-		return true
-	}
-	// Dietro un ponte USB, Windows dichiara il tipo come "Unspecified" perché
-	// vede il ponte, non il disco. Gli attributi SMART però lo tradiscono:
-	// scritture fallite su cella e livellamento dell'usura esistono solo sulla
-	// memoria flash, un disco meccanico non ha nulla del genere.
-	if d.SMART != nil {
-		for _, id := range []uint8{171, 172, 173, 174} {
-			if _, ok := d.SMART.Raw(id); ok {
-				return true
-			}
-		}
-	}
-	return false
+	return d.MediaType == "SSD" || d.BusType == "NVMe"
 }

@@ -2,54 +2,25 @@ package rules
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/shad272/diskseer/internal/model"
-)
-
-// Soglie. Sono il cuore del progetto e vanno difese con dati reali, non
-// copiate da un forum: ogni volta che una diagnosi si rivela sbagliata sul
-// campo, la correzione si fa qui.
-const (
-	hddTempWarnC = 50 // i meccanici soffrono molto prima degli SSD
-	hddTempCritC = 60
-	ssdTempWarnC = 70
-	ssdTempCritC = 80
-	wearWarnPct  = 80
-	wearCritPct  = 90
-	hddOldHours  = 30000 // ~3,4 anni acceso in continuazione
 )
 
 func isHDD(d model.Disk) bool { return d.MediaType == "HDD" }
 func isSSD(d model.Disk) bool { return d.MediaType == "SSD" }
 
-// ruleSystemDiskIsHDD è la regola più redditizia di tutte: nella grande
-// maggioranza dei "PC lento" portati in assistenza la causa è questa, e
-// nessun programma di diagnostica la dice in chiaro.
 func ruleSystemDiskIsHDD(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
 		if !d.IsSystemDisk || !isHDD(d) {
 			continue
 		}
-		b.add(Finding{
-			Severity: SevWarn,
-			Area:     areaPrestazioni(b.l),
-			Target:   d.Model,
-			Title: b.s("The operating system runs on a mechanical drive",
-				"Il sistema operativo gira su un disco meccanico"),
-			Detail: b.s(
-				"Windows is installed on a spinning hard drive. A mechanical disk "+
-					"sustains roughly 100 operations per second, an SSD tens of "+
-					"thousands: this is the single most common cause of a computer "+
-					"that takes minutes to boot and freezes when opening programs. "+
-					"No software fix recovers that difference.",
-				"Windows è installato su un hard disk tradizionale. Un disco "+
-					"meccanico regge circa 100 operazioni al secondo, un SSD decine "+
-					"di migliaia: è la causa più comune di un PC che impiega minuti "+
-					"ad avviarsi e si blocca aprendo i programmi. Nessun intervento "+
-					"software recupera questa differenza."),
-			Action: b.s(
-				"Replace it with an SSD and migrate the system. On this machine it is the single highest-value change you can make.",
-				"Sostituire con un SSD e migrare il sistema. È l'intervento con il rapporto costo/beneficio più alto su questa macchina."),
+		b.addDisk(d, Finding{
+			Severity: SevInfo, Area: areaPrestazioni(b.l),
+			Source: SourceWindows, Observation: ObservationContext, Confidence: ConfidenceHigh,
+			Title:    b.s("The operating system runs on a mechanical drive", "Il sistema operativo gira su un disco meccanico"),
+			Detail:   b.s("A mechanical drive adds seek latency to workloads with many small random reads. This scan did not measure the cause of any slowdown.", "Un disco meccanico aggiunge latenza di ricerca nei carichi con molte piccole letture casuali. La scansione non misura la causa di eventuali rallentamenti."),
+			Action:   b.s("If responsiveness is a concern, check disk activity under the affected workload before deciding whether to migrate to an SSD.", "Se il sistema risponde lentamente, controlla l'attività del disco durante il carico interessato prima di decidere se migrare a un SSD."),
 			Evidence: map[string]string{"mediaType": d.MediaType, "busType": d.BusType},
 		})
 	}
@@ -57,299 +28,152 @@ func ruleSystemDiskIsHDD(s model.Snapshot, b *builder) {
 
 func ruleDiskHealthStatus(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.HealthStatus == "" || d.HealthStatus == "Healthy" {
+		var sev Severity
+		switch {
+		case strings.EqualFold(d.HealthStatus, "Unhealthy"):
+			sev = SevCritical
+		case strings.EqualFold(d.HealthStatus, "Warning"):
+			sev = SevWarn
+		default:
 			continue
 		}
-		sev := SevWarn
-		if d.HealthStatus == "Unhealthy" {
-			sev = SevCritical
-		}
-		b.add(Finding{
-			Severity: sev,
-			Area:     areaDisco(b.l),
-			Target:   d.Model,
-			Title: b.f("Windows reports this drive as %q", "Windows segnala il disco come %q",
-				d.HealthStatus),
-			Detail: b.s(
-				"The system has downgraded the drive's health status. Windows only "+
-					"raises this after it has already seen errors — it is not a "+
-					"precautionary guess.",
-				"Il sistema ha declassato lo stato di salute del disco. È una "+
-					"segnalazione che Windows alza solo quando ha già visto errori, "+
-					"non una previsione prudenziale."),
-			Action: b.s(
-				"Copy the data now, then investigate with the full S.M.A.R.T. counters.",
-				"Fare subito una copia dei dati, poi approfondire con i contatori SMART completi."),
+		b.addDisk(d, Finding{
+			Severity: sev, Area: areaDisco(b.l),
+			Source: SourceWindows, Observation: ObservationCurrent, Confidence: ConfidenceHigh,
+			Title:    b.f("Windows reports this drive as %q", "Windows segnala il disco come %q", d.HealthStatus),
+			Detail:   b.s("The Windows storage provider reports a degraded state. The status does not identify the cause or replace device telemetry.", "Il provider di archiviazione Windows segnala uno stato degradato. Lo stato non identifica la causa e non sostituisce la telemetria del dispositivo."),
+			Action:   b.s("Verify a separate backup and check direct device telemetry or the manufacturer's diagnostics.", "Verifica un backup separato e controlla la telemetria diretta o la diagnostica del produttore."),
 			Evidence: map[string]string{"healthStatus": d.HealthStatus},
 		})
 	}
 }
 
-// ruleDiskUncorrectedErrors tace quando gli attributi SMART sono disponibili:
-// le regole SMART dicono la stessa cosa in modo più preciso, distinguendo i
-// settori già sostituiti da quelli illeggibili adesso. Due verdetti sullo
-// stesso guasto, con parole diverse, fanno dubitare di entrambi.
 func ruleDiskUncorrectedErrors(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.SMART != nil {
-			continue
-		}
-		var n uint64
-		var known bool
+		var read, write uint64
 		if d.ReadErrorsUncorr != nil {
-			n += *d.ReadErrorsUncorr
-			known = true
+			read = *d.ReadErrorsUncorr
 		}
 		if d.WriteErrUncorr != nil {
-			n += *d.WriteErrUncorr
-			known = true
+			write = *d.WriteErrUncorr
 		}
-		if !known || n == 0 {
+		if read == 0 && write == 0 {
 			continue
 		}
-		b.add(Finding{
-			Severity: SevCritical,
-			Area:     areaDisco(b.l),
-			Target:   d.Model,
-			Title: b.n(n,
-				"error the drive could not correct", "errors the drive could not correct",
-				"errore che il disco non è riuscito a correggere",
-				"errori che il disco non è riuscito a correggere"),
-			Detail: b.s(
-				"Every uncorrected error is a block of data the drive tried to "+
-					"re-read and failed to recover. This is not an early warning: it "+
-					"is a failure already in progress, and it tends to accelerate.",
-				"Ogni errore non corretto è un blocco di dati che il disco ha provato "+
-					"a rileggere e non ha recuperato. Non è un'avvisaglia: è un guasto "+
-					"già in corso, e tende ad accelerare."),
-			Action: b.s(
-				"Copy the data today, before anything else. Do not defragment and do not run long scans: they add stress to a drive that is already failing.",
-				"Copiare i dati oggi, prima di qualsiasi altra operazione. Non deframmentare e non eseguire scansioni lunghe: aggiungono sollecitazione a un disco che sta cedendo."),
-			Evidence: map[string]string{"uncorrectedTotal": fmt.Sprint(n)},
+		if write == 0 && d.ReadError == "" {
+			if h := nvmeReadings(d); h != nil && h.MediaErrors > 0 {
+				continue
+			}
+			pending, _ := conventionalHDDAttr(d, model.SMARTPendingSectors)
+			uncorrectable, _ := conventionalHDDAttr(d, model.SMARTOfflineUncorrect)
+			if pending > 0 || uncorrectable > 0 {
+				continue
+			}
+		}
+		evidence := make(map[string]string, 2)
+		if d.ReadErrorsUncorr != nil {
+			evidence["readErrorsUncorrected"] = fmt.Sprint(read)
+		}
+		if d.WriteErrUncorr != nil {
+			evidence["writeErrorsUncorrected"] = fmt.Sprint(write)
+		}
+		b.addDisk(d, Finding{
+			Severity: SevWarn, Area: areaDisco(b.l),
+			Source: SourceWindows, Observation: ObservationHistorical, Confidence: ConfidenceLimited,
+			Title:    b.s("Windows recorded uncorrected drive errors", "Windows ha registrato errori del disco non corretti"),
+			Detail:   b.s("The Windows storage provider reports uncorrected operations. Its counters do not identify unique blocks, affected files or when the errors occurred.", "Il provider di archiviazione Windows riporta operazioni non corrette. I suoi contatori non identificano blocchi univoci, file coinvolti o momento degli errori."),
+			Action:   b.s("Verify backups and compare the counters on a later scan. If they rise or data is unreadable, copy important files before intensive checks.", "Verifica i backup e confronta i contatori con una scansione successiva. Se aumentano o i dati sono illeggibili, copia i file importanti prima dei controlli intensivi."),
+			Evidence: evidence,
 		})
 	}
 }
 
 func ruleDiskWear(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.WearPercent == nil {
+		source, confidence := SourceWindows, ConfidenceLimited
+		var used int
+		switch {
+		case nvmeReadings(d) != nil:
+			source, confidence = SourceNVMe, ConfidenceHigh
+			used = d.NVMe.PercentageUsedPct
+		case d.NVMe == nil && d.WearPercent != nil && isSSD(d) && d.BusType != "USB":
+			used = *d.WearPercent
+		default:
 			continue
 		}
-		w := *d.WearPercent
-		switch {
-		case w >= wearCritPct:
-			b.add(Finding{
-				Severity: SevCritical,
-				Area:     areaDisco(b.l),
-				Target:   d.Model,
-				Title:    b.f("SSD at %d%% of its rated write life", "SSD al %d%% del consumo previsto", w),
-				Detail: b.s(
-					"The memory cells have nearly exhausted their guaranteed write cycles. Past this point many SSDs switch to read-only without warning.",
-					"Le celle di memoria hanno quasi esaurito i cicli di scrittura garantiti. Oltre questa soglia molti SSD passano in sola lettura senza preavviso."),
-				Action: b.s(
-					"Plan the replacement now and verify the backups actually work.",
-					"Pianificare la sostituzione adesso e verificare che i backup siano funzionanti."),
-				Evidence: map[string]string{"wearPercent": fmt.Sprint(w)},
-			})
-		case w >= wearWarnPct:
-			b.add(Finding{
-				Severity: SevWarn,
-				Area:     areaDisco(b.l),
-				Target:   d.Model,
-				Title:    b.f("SSD at %d%% of its rated write life", "SSD al %d%% del consumo previsto", w),
-				Detail: b.s(
-					"Wear is advanced but the drive is still within specification.",
-					"L'usura è avanzata ma il disco lavora ancora nei parametri."),
-				Action: b.s(
-					"Keep it monitored and avoid write-heavy workloads on it.",
-					"Tenerlo monitorato e non usarlo per carichi con molte scritture."),
-				Evidence: map[string]string{"wearPercent": fmt.Sprint(w)},
-			})
+		if used < 100 || used > 255 {
+			continue
 		}
+		display := fmt.Sprintf("%d%%", used)
+		if source == SourceNVMe && used == 255 {
+			display = b.s("at least 255%", "almeno il 255%")
+		}
+		b.addDisk(d, Finding{
+			Severity: SevWarn, Area: areaDisco(b.l),
+			Source: source, Observation: ObservationCurrent, Confidence: confidence,
+			Title:    b.f("Reported endurance used: %s", "Consumo di resistenza dichiarato: %s", display),
+			Detail:   b.s("The reported endurance estimate has reached or exceeded 100%. It does not determine when the drive will fail or whether it has become read-only.", "La stima di resistenza dichiarata ha raggiunto o superato il 100%. Non indica quando il disco si guasterà o se sia passato in sola lettura."),
+			Action:   b.s("Verify backups, confirm the estimate with the manufacturer's documentation and plan replacement according to the workload.", "Verifica i backup, conferma la stima con la documentazione del produttore e pianifica la sostituzione in funzione del carico."),
+			Evidence: map[string]string{"percentageUsed": fmt.Sprint(used)},
+		})
 	}
 }
 
+// With no device-defined thresholds, elevated temperatures are screening
+// signals. Device temperature reporting and limits vary by model.
 func ruleDiskTemperature(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.TemperatureC == nil {
+		if d.TemperatureC == nil || !isHDD(d) && !isSSD(d) {
 			continue
 		}
+		h := nvmeReadings(d)
 		t := *d.TemperatureC
-		warn, crit := ssdTempWarnC, ssdTempCritC
+		if t > 150 || (d.NVMe != nil && h == nil) || (d.SMART != nil && smartReadings(d) == nil) || (h != nil && h.TemperatureAlarm()) {
+			continue
+		}
+		warn := 80
 		if isHDD(d) {
-			warn, crit = hddTempWarnC, hddTempCritC
+			warn = 60
 		}
 		if t < warn {
 			continue
 		}
-		sev := SevWarn
-		if t >= crit {
-			sev = SevCritical
+		var source EvidenceSource
+		switch {
+		case h != nil && (h.CompositeTempReported || d.HealthAvailability == "") && h.CompositeTempC == t:
+			source = SourceNVMe
+		case d.SMART != nil:
+			// The snapshot has no per-field provenance for this fallback.
+		default:
+			source = SourceWindows
 		}
-		b.add(Finding{
-			Severity: sev,
-			Area:     areaTermica(b.l),
-			Target:   d.Model,
+		b.addDisk(d, Finding{
+			Severity: SevWarn, Area: areaTermica(b.l),
+			Source: source, Observation: ObservationCurrent, Confidence: ConfidenceLimited,
 			Title:    b.f("Drive at %d °C", "Disco a %d °C", t),
-			Detail: b.s(
-				"Heat shortens a drive's life and, on SSDs, triggers automatic performance throttling.",
-				"Il calore accorcia la vita del disco e, sugli SSD, fa intervenire la riduzione automatica delle prestazioni."),
-			Action: b.s(
-				"Check airflow inside the case and where the drive sits. On NVMe drives, confirm the heatsink is present and making contact.",
-				"Verificare il flusso d'aria nel case e la posizione del disco. Sugli NVMe controllare che il dissipatore sia presente e a contatto."),
-			Evidence: map[string]string{"temperatureC": fmt.Sprint(t)},
+			Detail:   b.f("The temperature exceeds this tool's screening level of %d °C. The manufacturer's limit depends on the model and sensor.", "La temperatura supera il livello di attenzione di %d °C usato da Diskseer. Il limite del produttore dipende dal modello e dal sensore.", warn),
+			Action:   b.s("Check ventilation and compare with the manufacturer's temperature range. Confirm an unexpected reading before changing hardware.", "Controlla la ventilazione e confronta il valore con l'intervallo del produttore. Conferma una lettura inattesa prima di intervenire sull'hardware."),
+			Evidence: map[string]string{"temperatureC": fmt.Sprint(t), "screeningLevelC": fmt.Sprint(warn)},
 		})
 	}
 }
 
-func ruleDiskAge(s model.Snapshot, b *builder) {
-	for _, d := range s.Disks {
-		if d.PowerOnHours == nil || !isHDD(d) || *d.PowerOnHours < hddOldHours {
-			continue
-		}
-		h := *d.PowerOnHours
-		b.add(Finding{
-			Severity: SevInfo,
-			Area:     areaDisco(b.l),
-			Target:   d.Model,
-			Title: b.f("Powered on for %d hours (about %d years)",
-				"Disco acceso da %d ore (circa %d anni)", h, h/8760),
-			Detail: b.s(
-				"The drive works, but it has outlived the typical service life of a mechanical disk. That is not a fault — it is a risk figure.",
-				"Il disco funziona ma ha superato la vita utile tipica di un meccanico. Non è un guasto, è un dato di rischio."),
-			Action: b.s(
-				"Do not let it hold the only copy of anything important.",
-				"Non affidargli l'unica copia di dati importanti."),
-			Evidence: map[string]string{"powerOnHours": fmt.Sprint(h)},
-		})
-	}
-}
-
-const ssdPeakTempWarnC = 75
-
-// ruleDiskPeakTemperature guarda la temperatura massima mai registrata, non
-// quella attuale.
-//
-// È la regola che smaschera il caso più frustrante dell'assistenza: il cliente
-// dice che il PC rallenta sotto carico, il tecnico lo controlla da fermo,
-// tutto risulta a posto e il problema viene archiviato come "impressione
-// dell'utente". Il picco storico è l'unica traccia che resta di un
-// surriscaldamento che avviene solo quando la macchina lavora davvero.
 func ruleDiskPeakTemperature(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
 		if d.TemperatureMaxC == nil || !isSSD(d) {
 			continue
 		}
 		peak := *d.TemperatureMaxC
-		if peak < ssdPeakTempWarnC {
+		if peak < 80 || peak > 150 || d.TemperatureC != nil && peak < *d.TemperatureC {
 			continue
 		}
-		now := b.s("unknown", "sconosciuta")
-		if d.TemperatureC != nil {
-			now = fmt.Sprintf("%d °C", *d.TemperatureC)
-		}
-		b.add(Finding{
-			Severity: SevWarn,
-			Area:     areaTermica(b.l),
-			Target:   d.Model,
-			Title: b.f("All-time peak of %d °C (now %s)",
-				"Picco storico di %d °C (ora %s)", peak, now),
-			Detail: b.s(
-				"The drive is cool right now, but it has previously reached a "+
-					"temperature at which it throttles itself to avoid damage. That "+
-					"happens under load: large file copies, updates, games. A check "+
-					"performed on an idle machine never sees it, which is why this "+
-					"kind of slowdown is almost always dismissed as the user "+
-					"imagining things.",
-				"Il disco è fresco adesso ma in passato ha raggiunto una temperatura "+
-					"alla quale riduce da solo le prestazioni per proteggersi. Succede "+
-					"sotto carico: copie di file grandi, aggiornamenti, giochi. Un "+
-					"controllo fatto a macchina ferma non lo rileva, ed è il motivo per "+
-					"cui questo tipo di rallentamento viene quasi sempre archiviato "+
-					"come impressione dell'utente."),
-			Action: b.s(
-				"Check the NVMe heatsink and the airflow in the case. A heatsink costing a few euros removes the problem.",
-				"Verificare il dissipatore dell'NVMe e il flusso d'aria nel case. Un dissipatore da pochi euro elimina il problema."),
+		b.addDisk(d, Finding{
+			Severity: SevInfo, Area: areaTermica(b.l),
+			Source: SourceWindows, Observation: ObservationHistorical, Confidence: ConfidenceLimited,
+			Title:    b.f("Reported temperature peak of %d °C", "Picco di temperatura riportato di %d °C", peak),
+			Detail:   b.s("This historical peak can guide thermal investigation. The reading gives no duration or evidence of performance throttling.", "Questo picco storico può orientare un'indagine termica. La lettura non indica la durata né dimostra una riduzione delle prestazioni."),
+			Action:   b.s("Check current cooling conditions and compare readings under ordinary workloads with the manufacturer's limits.", "Controlla il raffreddamento attuale e confronta le letture con i limiti del produttore durante il normale utilizzo."),
 			Evidence: map[string]string{"temperatureMaxC": fmt.Sprint(peak)},
-		})
-	}
-}
-
-const (
-	startStopRatedCycles = 45000 // limite tipico dichiarato dai costruttori
-	startStopPerHourWarn = 3.0
-	startStopMinHours    = 100 // sotto questa soglia il rapporto è rumore
-)
-
-// ruleDiskStartStopCycles riconosce il parcheggio aggressivo delle testine.
-//
-// Molti dischi da portatile hanno un risparmio energetico che ferma le testine
-// dopo pochi secondi di inattività. Ogni parcheggio è usura meccanica, e le
-// unità sono garantite per un numero finito di cicli: un disco che ne accumula
-// parecchi all'ora esaurisce quel budget in una frazione della vita prevista,
-// pur risultando perfettamente sano a ogni controllo SMART.
-func ruleDiskStartStopCycles(s model.Snapshot, b *builder) {
-	for _, d := range s.Disks {
-		// L'attributo 193 conta i parcheggi con precisione: se c'è, se ne
-		// occupa ruleSMARTLoadCycles e questa approssimazione va tolta di mezzo.
-		if d.SMART != nil {
-			if _, ok := d.SMART.Raw(model.SMARTLoadCycles); ok {
-				continue
-			}
-		}
-		if d.StartStopCycles == nil || !isHDD(d) {
-			continue
-		}
-		cycles := *d.StartStopCycles
-
-		if cycles >= startStopRatedCycles {
-			b.add(Finding{
-				Severity: SevWarn,
-				Area:     areaDisco(b.l),
-				Target:   d.Model,
-				Title: b.f("%d stop cycles: close to the design limit",
-					"%d cicli di arresto: vicino al limite di progetto", cycles),
-				Detail: b.s(
-					"The drive is approaching the number of mechanical cycles it was built for. From here the failure risk grows regardless of every other indicator.",
-					"Il disco si è avvicinato al numero di cicli meccanici per cui è stato costruito. Da qui in avanti il rischio di guasto cresce indipendentemente dagli altri indicatori."),
-				Action: b.s(
-					"Do not trust it with data that has no second copy.",
-					"Non affidargli dati di cui non esiste una seconda copia."),
-				Evidence: map[string]string{"startStopCycles": fmt.Sprint(cycles)},
-			})
-			continue
-		}
-
-		if d.PowerOnHours == nil || *d.PowerOnHours < startStopMinHours {
-			continue
-		}
-		perHour := float64(cycles) / float64(*d.PowerOnHours)
-		if perHour < startStopPerHourWarn {
-			continue
-		}
-		b.add(Finding{
-			Severity: SevInfo,
-			Area:     areaDisco(b.l),
-			Target:   d.Model,
-			Title: b.f("Heads parked %.1f times per hour",
-				"Testine parcheggiate %.1f volte l'ora", perHour),
-			Detail: b.f(
-				"%d stop cycles over %d powered hours. Power saving parks the heads "+
-					"too often: at this rate the drive reaches its mechanical design "+
-					"limit long before the end of its useful life, while passing every "+
-					"health check along the way.",
-				"%d cicli di arresto in %d ore di funzionamento. Il risparmio "+
-					"energetico ferma le testine troppo spesso: a questo ritmo il disco "+
-					"raggiunge il limite meccanico di progetto molto prima della fine "+
-					"della sua vita utile, pur restando sano a ogni controllo.",
-				cycles, *d.PowerOnHours),
-			Action: b.s(
-				"Reduce the drive's power-saving aggressiveness (APM setting) to extend its life.",
-				"Ridurre l'aggressività del risparmio energetico del disco (impostazione APM) per allungarne la vita."),
-			Evidence: map[string]string{
-				"startStopCycles": fmt.Sprint(cycles),
-				"powerOnHours":    fmt.Sprint(*d.PowerOnHours),
-			},
 		})
 	}
 }

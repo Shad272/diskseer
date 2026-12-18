@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/shad272/diskseer/internal/elevate"
 	"github.com/shad272/diskseer/internal/gui"
@@ -113,10 +112,7 @@ func (s *sessione) stampante() report.Printer {
 // Serve dopo un cambio di lingua: i verdetti contengono frasi già tradotte, e
 // senza questo passaggio il menu parlerebbe italiano sopra un referto inglese.
 func (s *sessione) ricalcola() {
-	if s.anonima {
-		s.snap.Anonimizza()
-	}
-	s.findings = rules.Run(s.snap, s.lingua)
+	s.findings = rules.Run(snapshotForOutput(s.snap, s.anonima), s.lingua)
 }
 
 func (s *sessione) codiceUscita() int {
@@ -139,6 +135,9 @@ func (s *sessione) datiDisponibili() bool {
 }
 
 func (s *sessione) opzioniHTML() report.HTMLOptions {
+	if s.anonima {
+		return report.HTMLOptions{Version: version}
+	}
 	return report.HTMLOptions{
 		Technician: s.cfg.Technician,
 		Contact:    s.cfg.Contact,
@@ -225,9 +224,9 @@ func (s *sessione) voci() []voce {
 			"temperature e spazio libero, aggiornati ogni %d secondi", int(s.cfg.Durata().Seconds())),
 		fai: vaDalVivo,
 	}, {
-		titolo: l.S("Open the report", "Apri il referto"),
-		aiuto: l.S("save an HTML page and open it in the browser",
-			"salva una pagina HTML e la apre nel browser"),
+		titolo: l.S("Open the dashboard", "Apri la dashboard"),
+		aiuto: l.S("open findings and device evidence in your browser",
+			"apre risultati ed evidenze dei dispositivi nel browser"),
 		fai: apriReferto,
 	}, {
 		titolo: l.S("Run the diagnosis again", "Ripeti la diagnosi"),
@@ -239,7 +238,7 @@ func (s *sessione) voci() []voce {
 		fai:    mostraDettagli,
 	}, {
 		titolo: l.S("Export the data", "Esporta i dati"),
-		aiuto:  l.S("anonymous JSON file, safe to send to someone", "file JSON anonimo, si può mandare a qualcuno"),
+		aiuto:  l.S("save a redacted JSON snapshot", "salva uno snapshot JSON con identità oscurata"),
 		fai:    esportaDati,
 	}}
 
@@ -373,7 +372,7 @@ func vaDalVivo(s *sessione) bool {
 			"The open report will keep updating too.",
 			"Anche il referto aperto continuerà ad aggiornarsi.")))
 	}
-	ciclaDalVivo(s.stampante(), &s.snap, s.ansi, s.cfg.Durata(), s.referto, s.opzioniHTML())
+	ciclaDalVivo(s.stampante(), &s.snap, s.ansi, s.cfg.Durata(), s.referto, s.opzioniHTML(), s.anonima)
 	s.ricalcola()
 	return false
 }
@@ -383,9 +382,9 @@ func apriReferto(s *sessione) bool {
 		return false
 	}
 	l := s.lingua
-	percorso := s.percorsoAccanto(nomeReferto())
+	percorso := s.percorsoAccanto(nomeReferto(s.anonima))
 
-	if err := report.WriteHTMLLang(percorso, l, s.snap, s.findings, s.opzioniHTML()); err != nil {
+	if err := report.WriteHTMLLang(percorso, l, snapshotForOutput(s.snap, s.anonima), s.findings, s.opzioniHTML()); err != nil {
 		s.avviso(err)
 		return false
 	}
@@ -422,7 +421,7 @@ func rifaiLaDiagnosi(s *sessione) bool {
 	s.erroreRaccolta = nil
 	s.snap = snap
 	s.ricalcola()
-	s.stampante().Print(s.snap, s.findings)
+	s.stampante().Print(snapshotForOutput(s.snap, s.anonima), s.findings)
 	return false
 }
 
@@ -430,7 +429,7 @@ func mostraDettagli(s *sessione) bool {
 	if !s.datiDisponibili() {
 		return false
 	}
-	s.stampante().PrintDetails(s.snap)
+	s.stampante().PrintDetails(snapshotForOutput(s.snap, s.anonima))
 	return false
 }
 
@@ -454,7 +453,7 @@ func esportaDati(s *sessione) bool {
 		s.avviso(err)
 		return false
 	}
-	percorso := s.percorsoAccanto("diskseer-data-" + time.Now().Format("2006-01-02-150405.000000000") + ".json")
+	percorso := s.percorsoAccanto(redactedFilename("diskseer-data-", ".json"))
 	if err := safefile.Write(percorso, append(raw, '\n')); err != nil {
 		s.avviso(err)
 		return false
@@ -462,8 +461,8 @@ func esportaDati(s *sessione) bool {
 
 	fmt.Fprintf(s.out(), "\n  %s %s\n", l.S("Data saved to:", "Dati salvati in:"), percorso)
 	fmt.Fprintf(s.out(), "  %s\n", s.stampante().C(report.Dim, l.S(
-		"Make, model and timestamps were removed. Every measurement is untouched.",
-		"Marca, modello e orari sono stati rimossi. Tutte le misure sono intatte.")))
+		"Identifying fields were removed. The retained measurements can still identify a system indirectly.",
+		"I campi identificativi sono stati rimossi. Le misure conservate possono ancora identificare indirettamente il sistema.")))
 	return false
 }
 

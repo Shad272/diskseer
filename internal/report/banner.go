@@ -2,8 +2,8 @@ package report
 
 import "strings"
 
-// bannerLines riprende il marchio: riquadro blu notte, disco chiaro e una sola
-// onda ECG arancione. Ogni riga del riquadro occupa esattamente 28 colonne:
+// Il marchio mostra un piatto chiaro e il braccio di lettura arancione.
+// Ogni riga del riquadro occupa esattamente 28 colonne:
 // tenere qui una larghezza fissa evita che i tre colori spezzino l'allineamento.
 //
 // Resta un ornamento: nessuna informazione del referto vive qui, e il
@@ -20,7 +20,7 @@ type bannerStyle uint8
 const (
 	bannerNavy bannerStyle = iota
 	bannerLight
-	bannerPulse
+	bannerArm
 )
 
 var bannerLines = [][]bannerSegment{
@@ -28,17 +28,17 @@ var bannerLines = [][]bannerSegment{
 	{{text: `│       `, style: bannerNavy}, {text: `▄██████████▄`, style: bannerLight}, {text: `       │`, style: bannerNavy}},
 	{{text: `│     `, style: bannerNavy}, {text: `▄██████████████▄`, style: bannerLight}, {text: `     │`, style: bannerNavy}},
 	{{text: `│   `, style: bannerNavy}, {text: `▄██████████████████▄`, style: bannerLight}, {text: `   │`, style: bannerNavy}, {text: `   ___ ___ ___ _  _____ ___ ___ ___`, style: bannerNavy}},
-	{{text: `│   `, style: bannerNavy}, {text: `████████`, style: bannerLight}, {text: `/\`, style: bannerPulse}, {text: `██████████`, style: bannerLight}, {text: `   │`, style: bannerNavy}, {text: `  |   \_ _/ __| |/ / __| __| __| _ \`, style: bannerNavy}},
-	{{text: `│   `, style: bannerNavy}, {text: `██`, style: bannerLight}, {text: `─────/  \`, style: bannerPulse}, {text: `█████████`, style: bannerLight}, {text: `   │`, style: bannerNavy}, {text: `  | |) | |\__ \ ' <\__ \ _|| _||   /`, style: bannerNavy}},
-	{{text: `│   `, style: bannerNavy}, {text: `██████████`, style: bannerLight}, {text: `\`, style: bannerPulse}, {text: `█████████`, style: bannerLight}, {text: `   │`, style: bannerNavy}, {text: `  |___/___|___/_|\_\___/___|___|_|_\`, style: bannerNavy}},
-	{{text: `│   `, style: bannerNavy}, {text: `███████████`, style: bannerLight}, {text: `\  /────`, style: bannerPulse}, {text: `█`, style: bannerLight}, {text: `   │`, style: bannerNavy}},
-	{{text: `│   `, style: bannerNavy}, {text: `████████████`, style: bannerLight}, {text: `\/`, style: bannerPulse}, {text: `██████`, style: bannerLight}, {text: `   │`, style: bannerNavy}},
+	{{text: `│   `, style: bannerNavy}, {text: `████████`, style: bannerLight}, {text: `    `, style: bannerArm}, {text: `████████`, style: bannerLight}, {text: `   │`, style: bannerNavy}, {text: `  |   \_ _/ __| |/ / __| __| __| _ \`, style: bannerNavy}},
+	{{text: `│   `, style: bannerNavy}, {text: `████████`, style: bannerLight}, {text: ` ●  `, style: bannerArm}, {text: `████████`, style: bannerLight}, {text: `   │`, style: bannerNavy}, {text: `  | |) | |\__ \ ' <\__ \ _|| _||   /`, style: bannerNavy}},
+	{{text: `│   `, style: bannerNavy}, {text: `█████████`, style: bannerLight}, {text: `  \\`, style: bannerArm}, {text: `███████`, style: bannerLight}, {text: `   │`, style: bannerNavy}, {text: `  |___/___|___/_|\_\___/___|___|_|_\`, style: bannerNavy}},
+	{{text: `│   `, style: bannerNavy}, {text: `█████████████`, style: bannerLight}, {text: `\\`, style: bannerArm}, {text: `█████`, style: bannerLight}, {text: `   │`, style: bannerNavy}},
+	{{text: `│   `, style: bannerNavy}, {text: `███████████████`, style: bannerLight}, {text: `\\`, style: bannerArm}, {text: `███`, style: bannerLight}, {text: `   │`, style: bannerNavy}},
 	{{text: `│     `, style: bannerNavy}, {text: `▀██████████████▀`, style: bannerLight}, {text: `     │`, style: bannerNavy}},
 	{{text: `│       `, style: bannerNavy}, {text: `▀██████████▀`, style: bannerLight}, {text: `       │`, style: bannerNavy}},
 	{{text: `╰──────────────────────────╯`, style: bannerNavy}},
 }
 
-const bannerTagline = "disk diagnostics that gives you a verdict, not a spreadsheet"
+const bannerTagline = "local storage diagnostics for Windows"
 
 // Banner restituisce l'intestazione ASCII con cui il programma si presenta.
 //
@@ -52,7 +52,7 @@ func Banner(color bool) string {
 		for _, seg := range segments {
 			if color {
 				switch seg.style {
-				case bannerPulse:
+				case bannerArm:
 					b.WriteString(bold + orange)
 				case bannerLight:
 					b.WriteString(bold)

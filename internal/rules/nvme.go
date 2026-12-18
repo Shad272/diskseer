@@ -2,342 +2,216 @@ package rules
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/shad272/diskseer/internal/model"
 )
 
-const (
-	spareWarnPct           = 20 // celle di riserva rimaste
-	unsafeShutdownWarnPct  = 10.0
-	unsafeShutdownInfoPct  = 3.0
-	unsafeShutdownMinCount = 10
-	lifeProjectionMinHours = 500  // sotto questa soglia la proiezione è rumore
-	lifeWarnHours          = 8760 // un anno di accensione residuo
-	lifeInfoHours          = 17520
-)
+// NVMe Base Specification 2.3, SMART / Health Information log (02h).
+const nvmePersistentMemoryWarning = 1 << 5
 
-// ruleNVMeCriticalWarning riporta i guasti che il disco dichiara da solo.
-//
-// Il byte di allarme critico è l'unico posto dove un NVMe ammette apertamente
-// di essere in avaria. Ogni bit acceso è una diagnosi già fatta dal
-// costruttore: non c'è niente da interpretare, solo da riferire.
+func nvmeReadings(d model.Disk) *model.NVMeHealth {
+	if d.NVMe == nil || !directTelemetryUsable(d) || !validNVMeSaturation(d.NVMe) {
+		return nil
+	}
+	return d.NVMe
+}
+
+func validNVMeSaturation(h *model.NVMeHealth) bool {
+	if len(h.SaturatedCounters) > 7 {
+		return false
+	}
+	for _, counter := range h.SaturatedCounters {
+		var value uint64
+		switch counter {
+		case "dataUnitsRead":
+			value = h.DataUnitsRead
+		case "dataUnitsWritten":
+			value = h.DataUnitsWritten
+		case "powerCycles":
+			value = h.PowerCycles
+		case "powerOnHours":
+			value = h.PowerOnHours
+		case "unsafeShutdowns":
+			value = h.UnsafeShutdowns
+		case "mediaErrors":
+			value = h.MediaErrors
+		case "errorLogEntries":
+			value = h.ErrorLogEntries
+		}
+		if value != math.MaxUint64 {
+			return false
+		}
+	}
+	return true
+}
+
 func ruleNVMeCriticalWarning(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.NVMe == nil || d.NVMe.CriticalWarning == 0 {
+		h := nvmeReadings(d)
+		if h == nil || h.CriticalWarning == 0 {
 			continue
 		}
-		h := *d.NVMe
-
-		add := func(sev Severity, titolo, dettaglio, azione string) {
-			b.add(Finding{
-				Severity: sev,
-				Area:     areaDisco(b.l),
-				Target:   d.Model,
-				Title:    titolo,
-				Detail:   dettaglio,
-				Action:   azione,
-				Evidence: map[string]string{
-					"criticalWarning": fmt.Sprintf("0x%02X", h.CriticalWarning),
-				},
+		add := func(sev Severity, title, detail, action string) {
+			b.addDisk(d, Finding{
+				Severity: sev, Area: areaDisco(b.l), Title: title, Detail: detail, Action: action,
+				Source: SourceNVMe, Observation: ObservationCurrent, Confidence: ConfidenceHigh,
+				Evidence: map[string]string{"criticalWarning": fmt.Sprintf("0x%02X", h.CriticalWarning)},
 			})
 		}
-
 		if h.ReadOnly() {
 			add(SevCritical,
-				b.s("The drive has switched to read-only", "Il disco è passato in sola lettura"),
-				b.s("The drive has exhausted its ability to write and protected itself by blocking all writes. Existing data is still readable, but nothing new can be saved and the condition is not reversible.",
-					"Il disco ha esaurito la propria capacità di scrivere e si è protetto bloccando ogni scrittura. I dati presenti sono ancora leggibili, ma non è possibile salvarne di nuovi e la condizione non è reversibile."),
-				b.s("Copy everything off it now and replace the drive. It cannot be repaired.",
-					"Copiare subito tutto il contenuto su un altro supporto e sostituire il disco. Non è riparabile."))
+				b.s("The drive reports read-only media", "Il disco segnala il supporto in sola lettura"),
+				b.s("The NVMe controller reports that the media has entered read-only mode. File readability and the cause still need verification.", "Il controller NVMe segnala che il supporto è passato in sola lettura. La leggibilità dei file e la causa vanno verificate."),
+				b.s("Copy readable data to another device now. Verify the copy, then arrange service or replacement.", "Copia subito i dati leggibili su un altro dispositivo. Verifica la copia, poi valuta l'assistenza o la sostituzione."))
 		}
 		if h.ReliabilityDegraded() {
 			add(SevCritical,
-				b.s("The drive reports its own reliability as degraded",
-					"Il disco dichiara la propria affidabilità compromessa"),
-				b.s("The drive itself is reporting that its memory subsystem is no longer reliable. This is not a threshold-based prediction: it is a diagnosis made by the manufacturer's firmware.",
-					"È il disco stesso a segnalare che il sottosistema di memoria non è più affidabile. Non è una previsione basata su soglie: è una diagnosi fatta dal firmware del costruttore."),
-				b.s("Back up immediately and replace. No software fix recovers this condition.",
-					"Backup immediato e sostituzione. Nessun intervento software recupera questa condizione."))
+				b.s("The drive reports degraded reliability", "Il disco segnala affidabilità degradata"),
+				b.s("The controller reports a significant media or internal reliability issue.", "Il controller segnala un problema rilevante del supporto o di affidabilità interna."),
+				b.s("Verify backups immediately and arrange service or replacement.", "Verifica subito i backup e valuta l'assistenza o la sostituzione."))
 		}
-		if h.SpareBelowThreshold() {
+		if h.SpareBelowThreshold() && validSpare(h) && h.AvailableSparePct < h.AvailableSpareThreshPct {
 			add(SevCritical,
-				b.s("Spare cells below the safety threshold", "Celle di riserva sotto la soglia di sicurezza"),
-				b.s("Every SSD keeps spare cells to replace those that fail. This drive has consumed its reserve below the manufacturer's limit: from here, a failure has no replacement available.",
-					"Ogni SSD tiene celle di scorta per rimpiazzare quelle che si guastano. Il disco ha consumato la riserva fin sotto il limite fissato dal costruttore: da qui in avanti un guasto non ha più rimpiazzi disponibili."),
-				b.s("Replace the drive. In the meantime, avoid writing to it.",
-					"Sostituire il disco. Nel frattempo evitare di scriverci sopra."))
+				b.s("Available spare capacity below the device threshold", "Capacità di riserva sotto la soglia del dispositivo"),
+				b.s("The NVMe controller raised its low-spare warning. The reserve may still have capacity.", "Il controller NVMe ha alzato l'allarme di riserva bassa. La riserva può avere ancora capacità."),
+				b.s("Verify backups now and plan service or replacement.", "Verifica subito i backup e pianifica l'assistenza o la sostituzione."))
 		}
 		if h.TemperatureAlarm() {
 			add(SevWarn,
-				b.s("The drive is raising a temperature alarm", "Il disco segnala allarme di temperatura"),
-				b.s("The internal sensor is outside the intended operating range.",
-					"Il sensore interno è fuori dall'intervallo di funzionamento previsto."),
-				b.s("Check the heatsink and airflow before heat starts shortening the drive's life.",
-					"Verificare dissipatore e flusso d'aria prima che il calore riduca la vita del disco."))
+				b.s("The drive reports a temperature alarm", "Il disco segnala un allarme di temperatura"),
+				b.s("A controller temperature sensor is outside its configured range. The flag covers both upper and lower thresholds.", "Un sensore del controller è fuori dall'intervallo configurato. Il bit copre sia la soglia superiore sia quella inferiore."),
+				b.s("Check current temperatures, operating conditions and the device documentation.", "Controlla le temperature attuali, le condizioni operative e la documentazione del dispositivo."))
 		}
 		if h.BackupFailed() {
 			add(SevWarn,
-				b.s("Volatile memory backup device has failed",
-					"Dispositivo di salvataggio della memoria volatile guasto"),
-				b.s("The circuit meant to flush the cache to persistent storage on power loss is not working: a sudden outage can lose whatever is still cached.",
-					"Il circuito che dovrebbe scrivere la cache su memoria permanente in caso di mancanza di corrente non funziona: un'interruzione improvvisa può far perdere i dati ancora in cache."),
-				b.s("Do not use this drive for critical data until it is replaced.",
-					"Non usare questo disco per dati critici finché non viene sostituito."))
+				b.s("The drive reports volatile-memory backup failure", "Il disco segnala un guasto alla protezione della memoria volatile"),
+				b.s("Data held in volatile memory may be lost during a power interruption.", "I dati nella memoria volatile potrebbero andare persi durante un'interruzione dell'alimentazione."),
+				b.s("Verify a separate backup and consult the manufacturer about the device's power-loss protection.", "Verifica un backup separato e consulta il produttore sulla protezione dalle interruzioni di alimentazione."))
+		}
+		if h.CriticalWarning&nvmePersistentMemoryWarning != 0 {
+			add(SevWarn,
+				b.s("Persistent memory region reports a warning", "La regione di memoria persistente segnala un avviso"),
+				b.s("The controller reports an unreliable or read-only persistent memory region.", "Il controller segnala una regione di memoria persistente inaffidabile o in sola lettura."),
+				b.s("Check workloads using the persistent memory region and verify backups before servicing the device.", "Controlla le attività che usano la regione di memoria persistente e verifica i backup prima di intervenire sul dispositivo."))
+		}
+		if unknown := h.CriticalWarning & 0xc0; unknown != 0 {
+			b.addDisk(d, Finding{
+				Severity: SevInfo, Area: areaDiagnosi(b.l), SuiLimiti: true,
+				Source: SourceNVMe, Observation: ObservationCurrent, Confidence: ConfidenceLimited,
+				Title:    b.s("NVMe warning contains unrecognized flags", "L'avviso NVMe contiene bit non riconosciuti"),
+				Detail:   b.s("The meaning of these warning bits is unavailable to this version of Diskseer.", "Il significato di questi bit di avviso è indisponibile in questa versione di Diskseer."),
+				Action:   b.s("Check the firmware documentation or confirm with another diagnostic tool.", "Consulta la documentazione del firmware o verifica con un altro strumento diagnostico."),
+				Evidence: map[string]string{"criticalWarning": fmt.Sprintf("0x%02X", h.CriticalWarning)},
+			})
 		}
 	}
 }
 
-// ruleNVMeMediaErrors è la regola che colma il buco lasciato da Windows.
-//
-// Get-StorageReliabilityCounter non riporta alcun contatore di errore per gli
-// NVMe: prima di leggere il disco direttamente, il segnale più importante di
-// tutti era semplicemente invisibile.
 func ruleNVMeMediaErrors(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.NVMe == nil || d.NVMe.MediaErrors == 0 {
+		h := nvmeReadings(d)
+		if h == nil || h.MediaErrors == 0 {
 			continue
 		}
-		n := d.NVMe.MediaErrors
-		b.add(Finding{
-			Severity: SevCritical,
-			Area:     areaDisco(b.l),
-			Target:   d.Model,
-			Title: b.n(n, "data integrity error", "data integrity errors",
-				"errore di integrità dei dati", "errori di integrità dei dati"),
-			Detail: b.s(
-				"The drive found data that does not match what was written and could not correct it. This is not an early warning: the data is already lost, and the counter tends to grow faster over time.",
-				"Il disco ha rilevato dati che non corrispondono a quanto era stato scritto e che non è riuscito a correggere. Non è un'avvisaglia: sono dati già persi, e il contatore tende a crescere sempre più in fretta."),
-			Action: b.s(
-				"Copy the data today and plan the replacement. Do not be reassured by the drive appearing to work normally.",
-				"Copiare i dati oggi e pianificare la sostituzione. Non fidarsi del fatto che il disco sembri funzionare normalmente."),
-			Evidence: map[string]string{
-				"mediaErrors":     fmt.Sprint(n),
-				"errorLogEntries": fmt.Sprint(d.NVMe.ErrorLogEntries),
-			},
+		n := h.MediaErrors
+		count, saturated := nvmeCount(h, "mediaErrors", n)
+		logEntries, _ := nvmeCount(h, "errorLogEntries", h.ErrorLogEntries)
+		title := b.n(n, "recorded media or data integrity error", "recorded media or data integrity errors", "errore storico del supporto o di integrità dei dati", "errori storici del supporto o di integrità dei dati")
+		if saturated {
+			title = b.s("Media or integrity counter exceeds the display range", "Il contatore degli errori di supporto o integrità supera il limite di visualizzazione")
+		}
+		b.addDisk(d, Finding{
+			Severity: SevWarn, Area: areaDisco(b.l),
+			Source: SourceNVMe, Observation: ObservationHistorical, Confidence: ConfidenceHigh,
+			Title:    title,
+			Detail:   b.s("The controller has recorded unrecovered integrity errors. This count supplies neither the time nor the affected files. A rise between comparable readings indicates new recorded errors.", "Il controller ha registrato errori di integrità non recuperati. Il contatore non indica quando si sono verificati o quali file siano coinvolti. Un aumento tra letture comparabili indica nuovi errori registrati."),
+			Action:   b.s("Verify backups now. If the count rises or reads fail, copy important data before running intensive checks.", "Verifica subito i backup. Se il contatore cresce o le letture falliscono, copia i dati importanti prima dei controlli intensivi."),
+			Evidence: map[string]string{"mediaErrors": count, "errorLogEntries": logEntries},
 		})
 	}
+}
+
+func nvmeCount(h *model.NVMeHealth, key string, n uint64) (string, bool) {
+	for _, name := range h.SaturatedCounters {
+		if name == key {
+			return fmt.Sprintf(">%d", n), true
+		}
+	}
+	return fmt.Sprint(n), false
+}
+
+func validSpare(h *model.NVMeHealth) bool {
+	return h.AvailableSparePct >= 0 && h.AvailableSparePct <= 100 && h.AvailableSpareThreshPct >= 0 && h.AvailableSpareThreshPct <= 100
 }
 
 func ruleNVMeAvailableSpare(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		// Il caso "sotto soglia" lo dichiara già il byte di allarme critico:
-		// qui interessa avvisare prima che ci si arrivi.
-		if d.NVMe == nil || d.NVMe.SpareBelowThreshold() {
+		h := nvmeReadings(d)
+		if h == nil {
 			continue
 		}
-		h := *d.NVMe
-		if h.AvailableSparePct == 0 || h.AvailableSparePct >= spareWarnPct {
+		valid := validSpare(h)
+		below := h.AvailableSparePct < h.AvailableSpareThreshPct
+		if (valid && below == h.SpareBelowThreshold()) || (!valid && !h.SpareBelowThreshold()) {
 			continue
 		}
-		b.add(Finding{
-			Severity: SevWarn,
-			Area:     areaDisco(b.l),
-			Target:   d.Model,
-			Title:    b.f("Spare cells at %d%%", "Celle di riserva al %d%%", h.AvailableSparePct),
-			Detail: b.f(
-				"The spare cells used to replace failed ones are running out. The manufacturer's alarm threshold is %d%%: below that the drive has no replacements left.",
-				"Le celle di scorta usate per rimpiazzare quelle guaste stanno finendo. La soglia di allarme del costruttore è al %d%%: sotto quel valore il disco non avrà più rimpiazzi.",
-				h.AvailableSpareThreshPct),
-			Action: b.s(
-				"Plan the replacement before reaching the threshold, not after.",
-				"Pianificare la sostituzione prima di raggiungere la soglia, non dopo."),
-			Evidence: map[string]string{
-				"availableSpare": fmt.Sprint(h.AvailableSparePct),
-				"spareThreshold": fmt.Sprint(h.AvailableSpareThreshPct),
-			},
+		title := b.f("Available spare capacity at %d%%", "Capacità di riserva al %d%%", h.AvailableSparePct)
+		detail := b.f("The reported spare is below the device's %d%% threshold while the warning bit is clear. Verify this inconsistent reading.", "La riserva riportata è sotto la soglia del %d%% del dispositivo con il bit di avviso disattivato. Verifica questa lettura incoerente.", h.AvailableSpareThreshPct)
+		if h.SpareBelowThreshold() {
+			title = b.s("The drive raised a low-spare warning", "Il disco ha segnalato una riserva bassa")
+			detail = b.s("The device raised the warning, but the reported spare and threshold do not corroborate it.", "Il disco ha alzato l’allarme, ma i valori riportati per riserva e soglia non lo confermano.")
+		}
+		b.addDisk(d, Finding{
+			Severity: SevWarn, Area: areaDisco(b.l),
+			Source: SourceNVMe, Observation: ObservationCurrent, Confidence: ConfidenceLimited,
+			Title:    title,
+			Detail:   detail,
+			Action:   b.s("Verify backups and confirm the reading with a new scan or the manufacturer's tool.", "Verifica i backup e conferma la lettura con una nuova scansione o con lo strumento del produttore."),
+			Evidence: map[string]string{"availableSpare": fmt.Sprint(h.AvailableSparePct), "spareThreshold": fmt.Sprint(h.AvailableSpareThreshPct), "criticalWarning": fmt.Sprintf("0x%02X", h.CriticalWarning)},
 		})
 	}
 }
 
-// ruleNVMeUnsafeShutdowns collega un dato del disco a un sintomo di sistema.
-//
-// Uno spegnimento anomalo è una mancanza di corrente, un blocco o un riavvio
-// forzato mentre il disco stava ancora scrivendo. Non danneggia il disco, ma è
-// la causa numero uno di file system corrotti — e quella corruzione compare
-// altrove, su un volume, dove nessuno la collega più allo spegnimento.
-// Mettere insieme le due cose è esattamente il lavoro che un tecnico fa a
-// mente e che nessun programma di diagnostica fa al posto suo.
 func ruleNVMeUnsafeShutdowns(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.NVMe == nil {
+		h := nvmeReadings(d)
+		if h == nil || h.UnsafeShutdowns == 0 {
 			continue
 		}
-		h := *d.NVMe
-		if h.PowerCycles == 0 || h.UnsafeShutdowns < unsafeShutdownMinCount {
-			continue
+		count, saturated := nvmeCount(h, "unsafeShutdowns", h.UnsafeShutdowns)
+		cycles, _ := nvmeCount(h, "powerCycles", h.PowerCycles)
+		title := b.n(h.UnsafeShutdowns, "recorded unsafe shutdown", "recorded unsafe shutdowns", "spegnimento anomalo registrato", "spegnimenti anomali registrati")
+		if saturated {
+			title = b.s("Unsafe shutdown counter exceeds the display range", "Il contatore degli spegnimenti anomali supera il limite di visualizzazione")
 		}
-		pct := float64(h.UnsafeShutdowns) / float64(h.PowerCycles) * 100
-
-		var sev Severity
-		switch {
-		case pct >= unsafeShutdownWarnPct:
-			sev = SevWarn
-		case pct >= unsafeShutdownInfoPct:
-			sev = SevInfo
-		default:
-			continue
-		}
-
-		dettaglio := b.f(
-			"Out of %d power-ups, %d times the computer shut down while the drive "+
-				"was still writing (%.1f%%): power loss, freezes, or holding the "+
-				"power button. The drive survives it undamaged, but this is exactly "+
-				"how file systems get corrupted.",
-			"Su %d accensioni, %d volte il computer si è spento mentre il disco "+
-				"stava ancora scrivendo (%.1f%%): mancanza di corrente, blocchi, o "+
-				"spegnimento tenendo premuto il pulsante. Il disco regge senza danni, "+
-				"ma è così che i file system si corrompono.",
-			h.PowerCycles, h.UnsafeShutdowns, pct)
-
-		if corrotti := volumiDaRiparare(s); corrotti != "" {
-			dettaglio += b.f(" On this machine the following indeed needs repair: %s.",
-				" Su questa macchina risulta infatti da riparare: %s.", corrotti)
-		}
-
-		b.add(Finding{
-			Severity: sev,
-			Area:     areaSistema(b.l),
-			Target:   d.Model,
-			Title: b.f("%d unsafe shutdowns out of %d power-ups",
-				"%d spegnimenti anomali su %d accensioni", h.UnsafeShutdowns, h.PowerCycles),
-			Detail: dettaglio,
-			Action: b.s(
-				"Find the cause of the shutdowns: power supply, overheating, system freezes. Repairing file systems without removing the cause means doing it again and again.",
-				"Individuare la causa degli spegnimenti: alimentatore, surriscaldamento, blocchi di sistema. Riparare i file system senza rimuovere la causa significa rifarlo di continuo."),
-			Evidence: map[string]string{
-				"unsafeShutdowns": fmt.Sprint(h.UnsafeShutdowns),
-				"powerCycles":     fmt.Sprint(h.PowerCycles),
-			},
+		b.addDisk(d, Finding{
+			Severity: SevInfo, Area: areaSistema(b.l),
+			Source: SourceNVMe, Observation: ObservationHistorical, Confidence: ConfidenceHigh,
+			Title:    title,
+			Detail:   b.s("The controller recorded power losses without a shutdown notification. The count supplies no timestamps or evidence about active writes, a specific filesystem, or the cause.", "Il controller ha registrato perdite di alimentazione senza notifica di spegnimento. Il contatore non fornisce orari né evidenze su scritture in corso, uno specifico filesystem o la causa."),
+			Action:   b.s("If the counter rises unexpectedly, compare it with the Windows system event log and check power or removal practices.", "Se il contatore aumenta senza spiegazione, confrontalo con il registro eventi di Windows e controlla l'alimentazione o le modalità di rimozione."),
+			Evidence: map[string]string{"unsafeShutdowns": count, "powerCycles": cycles},
 		})
 	}
 }
 
-func volumiDaRiparare(s model.Snapshot) string {
-	var out string
-	for _, v := range s.Volumes {
-		if v.HealthStatus == "" || v.HealthStatus == "Healthy" {
-			continue
-		}
-		if out != "" {
-			out += ", "
-		}
-		out += v.DriveLetter + ":"
-	}
-	return out
-}
-
-// ruleNVMeThermalThrottleTime è la prova, non l'indizio.
-//
-// La temperatura massima registrata suggerisce che il disco si sia scaldato.
-// Questo contatore dice per quanti minuti è rimasto sopra la soglia di
-// allarme: è la differenza fra "potrebbe aver rallentato" e "ha rallentato,
-// per questo tempo".
-func ruleNVMeThermalThrottleTime(s model.Snapshot, b *builder) {
+func ruleNVMeThermalHistory(s model.Snapshot, b *builder) {
 	for _, d := range s.Disks {
-		if d.NVMe == nil {
+		h := nvmeReadings(d)
+		if h == nil {
 			continue
 		}
-		h := *d.NVMe
-		if h.CriticalTempTimeMin > 0 {
-			b.add(Finding{
-				Severity: SevCritical,
-				Area:     areaTermica(b.l),
-				Target:   d.Model,
-				Title: b.n(uint64(h.CriticalTempTimeMin),
-					"minute spent beyond the critical temperature",
-					"minutes spent beyond the critical temperature",
-					"minuto passato oltre la temperatura critica",
-					"minuti passati oltre la temperatura critica"),
-				Detail: b.s(
-					"The drive exceeded the temperature beyond which the manufacturer does not guarantee operation. At that point it throttles performance drastically, and sustained heat shortens the life of the cells.",
-					"Il disco ha superato la temperatura oltre la quale il costruttore non ne garantisce il funzionamento. A quel punto riduce drasticamente le prestazioni, e il calore prolungato accorcia la vita delle celle."),
-				Action: b.s(
-					"Fix the cooling before anything else: a heatsink on the NVMe drive and case ventilation.",
-					"Intervenire sul raffreddamento prima di qualsiasi altra cosa: dissipatore sull'NVMe e ventilazione del case."),
-				Evidence: map[string]string{"criticalTempTimeMinutes": fmt.Sprint(h.CriticalTempTimeMin)},
-			})
+		if h.CriticalTempTimeMin == 0 && h.WarningTempTimeMin == 0 {
 			continue
 		}
-		if h.WarningTempTimeMin > 0 {
-			b.add(Finding{
-				Severity: SevWarn,
-				Area:     areaTermica(b.l),
-				Target:   d.Model,
-				Title: b.n(uint64(h.WarningTempTimeMin),
-					"minute spent above the thermal warning threshold",
-					"minutes spent above the thermal warning threshold",
-					"minuto passato sopra la soglia di allarme termico",
-					"minuti passati sopra la soglia di allarme termico"),
-				Detail: b.s(
-					"This is not an estimate: the drive counted the minutes it spent too hot. During those minutes it throttled itself, which is why the machine slows down under load while passing every check performed at idle.",
-					"Non è una stima: il disco ha contato i minuti in cui è stato troppo caldo. In quei momenti ha ridotto le prestazioni per proteggersi, ed è il motivo per cui la macchina rallenta sotto carico pur risultando a posto in ogni controllo fatto da ferma."),
-				Action: b.s(
-					"Fit or check the NVMe heatsink and the airflow in the case.",
-					"Montare o verificare il dissipatore dell'NVMe e il flusso d'aria nel case."),
-				Evidence: map[string]string{"warningTempTimeMinutes": fmt.Sprint(h.WarningTempTimeMin)},
-			})
-		}
-	}
-}
-
-// ruleNVMeLifeProjection stima quanto manca, invece di limitarsi a dire quanto
-// è stato consumato.
-//
-// "Vita consumata: 60%" non dice niente di utile da solo: dipende da quanto
-// tempo c'è voluto. Sessanta per cento in dieci anni va benissimo, sessanta
-// per cento in otto mesi significa che il disco muore l'anno prossimo. Il
-// dato che serve al cliente è il secondo, e si ricava dai due che abbiamo.
-func ruleNVMeLifeProjection(s model.Snapshot, b *builder) {
-	for _, d := range s.Disks {
-		if d.NVMe == nil {
-			continue
-		}
-		h := *d.NVMe
-		if h.PercentageUsedPct <= 0 || h.PowerOnHours < lifeProjectionMinHours {
-			continue
-		}
-
-		totaliPrevisti := h.PowerOnHours * 100 / uint64(h.PercentageUsedPct)
-		if totaliPrevisti <= h.PowerOnHours {
-			continue
-		}
-		residue := totaliPrevisti - h.PowerOnHours
-
-		var sev Severity
-		switch {
-		case residue < lifeWarnHours:
-			sev = SevWarn
-		case residue < lifeInfoHours:
-			sev = SevInfo
-		default:
-			continue
-		}
-
-		b.add(Finding{
-			Severity: sev,
-			Area:     areaDisco(b.l),
-			Target:   d.Model,
-			Title: b.f("Estimated life left: about %d hours of use (%d%% already consumed)",
-				"Vita residua stimata: circa %d ore di utilizzo (%d%% già consumato)",
-				residue, h.PercentageUsedPct),
-			Detail: b.f(
-				"The drive has consumed %d%% of its life over %d powered hours. At "+
-					"the same write rate, the reserve runs out within the time shown. "+
-					"The estimate holds as long as usage stays the same: heavier use "+
-					"shortens it.",
-				"Il disco ha consumato il %d%% della propria vita in %d ore di "+
-					"funzionamento. Mantenendo lo stesso ritmo di scrittura, la riserva "+
-					"si esaurisce entro il tempo indicato. La stima vale finché l'uso "+
-					"resta questo: un utilizzo più intenso la accorcia.",
-				h.PercentageUsedPct, h.PowerOnHours),
-			Action: b.s(
-				"Plan the replacement in advance and verify a working backup exists.",
-				"Pianificare la sostituzione con anticipo e verificare che esista un backup funzionante."),
-			Evidence: map[string]string{
-				"percentageUsed":   fmt.Sprint(h.PercentageUsedPct),
-				"powerOnHours":     fmt.Sprint(h.PowerOnHours),
-				"terabytesWritten": fmt.Sprintf("%.1f", h.TerabyteScritti()),
-			},
+		b.addDisk(d, Finding{
+			Severity: SevInfo, Area: areaTermica(b.l),
+			Source: SourceNVMe, Observation: ObservationHistorical, Confidence: ConfidenceHigh,
+			Title:    b.s("Time recorded above a thermal threshold", "Tempo registrato sopra la soglia termica"),
+			Detail:   b.f("The NVMe log records %d minutes in the warning range and %d minutes in the critical range. The counters measure thermal exposure. Performance throttling needs separate evidence.", "Il log NVMe riporta %d minuti nell'intervallo di avviso e %d minuti nell'intervallo critico. I contatori misurano l'esposizione termica. Per verificare una riduzione delle prestazioni servono altre evidenze.", h.WarningTempTimeMin, h.CriticalTempTimeMin),
+			Action:   b.s("Check current temperatures and cooling if the counters increase.", "Controlla le temperature attuali e il raffreddamento se i contatori aumentano."),
+			Evidence: map[string]string{"warningTempTimeMinutes": fmt.Sprint(h.WarningTempTimeMin), "criticalTempTimeMinutes": fmt.Sprint(h.CriticalTempTimeMin)},
 		})
 	}
 }

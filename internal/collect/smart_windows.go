@@ -5,7 +5,6 @@ package collect
 import (
 	"encoding/binary"
 	"fmt"
-	"strconv"
 	"syscall"
 
 	"github.com/shad272/diskseer/internal/model"
@@ -40,13 +39,9 @@ const (
 	ataDriveHeadDefault    = 0xA0
 	smartAttributeDataSize = 512
 
-	// Dimensioni delle strutture Windows. La sottrazione di 1 non è un errore:
-	// entrambe finiscono con un array dichiarato di un solo byte, che in realtà
-	// ne contiene molti di più. È un modo di scrivere strutture a lunghezza
-	// variabile che risale a prima che il C avesse un modo pulito di farlo, e
-	// Windows lo usa ancora perché non può rompere la compatibilità.
-	sizeSendCmdInParams  = 36 // SENDCMDINPARAMS
-	sizeSendCmdOutHeader = 16 // parte fissa di SENDCMDOUTPARAMS, poi i dati
+	// Fixed sizes of the packed Windows structs up to (excluding) bBuffer.
+	sizeSendCmdInParams  = 32
+	sizeSendCmdOutHeader = 16
 )
 
 // nomiAttributi traduce gli identificativi nei loro significati.
@@ -102,27 +97,8 @@ var nomiAttributi = map[uint8]string{
 // numero senza etichetta si va a verificare, un'etichetta sbagliata la si
 // crede.
 
-// readSMART interroga il disco numero deviceID.
-func readSMART(deviceID string) (*model.SMARTData, error) {
-	var risultato *model.SMARTData
-	err := suDispositivo(deviceID, func(h syscall.Handle) error {
-		var e error
-		risultato, e = leggiAttributiSMART(h, deviceID)
-		return e
-	})
-	if err != nil {
-		return nil, err
-	}
-	return risultato, nil
-}
-
 func leggiAttributiSMART(h syscall.Handle, deviceID string) (*model.SMARTData, error) {
 	path := `\\.\PhysicalDrive` + deviceID
-
-	num, err := strconv.Atoi(deviceID)
-	if err != nil {
-		return nil, fmt.Errorf("numero disco non valido: %q", deviceID)
-	}
 
 	// SENDCMDINPARAMS: la domanda, cioè i registri da caricare nel disco.
 	in := make([]byte, sizeSendCmdInParams)
@@ -134,15 +110,15 @@ func leggiAttributiSMART(h syscall.Handle, deviceID string) (*model.SMARTData, e
 	in[8] = smartCylinderHigh                                     // CylinderHigh
 	in[9] = ataDriveHeadDefault                                   // DriveHead
 	in[10] = ataCmdSMART                                          // Command
-	in[12] = byte(num)                                            // bDriveNumber
+	// bDriveNumber is opaque. Windows selects the disk from its handle.
 
 	// SENDCMDOUTPARAMS: 16 byte di intestazione, poi i 512 del disco.
 	out := make([]byte, sizeSendCmdOutHeader+smartAttributeDataSize)
 
 	var returned uint32
-	err = syscall.DeviceIoControl(
+	err := syscall.DeviceIoControl(
 		h, smartRcvDriveData,
-		&in[0], uint32(len(in)-1),
+		&in[0], uint32(len(in)),
 		&out[0], uint32(len(out)),
 		&returned, nil,
 	)
@@ -150,18 +126,55 @@ func leggiAttributiSMART(h syscall.Handle, deviceID string) (*model.SMARTData, e
 		return nil, fmt.Errorf("lettura SMART di %s: %w", path, err)
 	}
 
-	// L'intestazione riporta l'esito visto dal driver e dal disco. Windows può
-	// restituire "operazione riuscita" pur avendo ricevuto un rifiuto dal
-	// disco: se questi due byte non sono zero, i 512 byte che seguono non
-	// vogliono dire niente e vanno buttati, non interpretati.
-	if driverErr, ideErr := out[4], out[5]; driverErr != 0 || ideErr != 0 {
-		return nil, fmt.Errorf("il disco %s ha rifiutato il comando SMART (driver=%d, ide=%d)",
-			path, driverErr, ideErr)
-	}
+	return parseSMARTResponse(out, returned)
+}
 
-	attrs := parseSMARTAttributes(out[sizeSendCmdOutHeader:])
+func parseSMARTResponse(out []byte, returned uint32) (*model.SMARTData, error) {
+	if returned < sizeSendCmdOutHeader || uint64(returned) > uint64(len(out)) {
+		return nil, telemetryError{"invalid_response", "invalid SMART response header length"}
+	}
+	// DeviceIoControl can succeed even though the device rejected the command.
+	if driverErr, ideErr := out[4], out[5]; driverErr != 0 || ideErr != 0 {
+		state := model.HealthAvailability("unavailable")
+		switch driverErr {
+		case 3, 6, 9: // SMART_INVALID_COMMAND, SMART_INVALID_IOCTL, SMART_NOT_SUPPORTED
+			state = "unsupported"
+		case 5, 10: // SMART_INVALID_DRIVE, SMART_NO_IDE_DEVICE
+			state = "temporary_error"
+		}
+		return nil, telemetryError{state, fmt.Sprintf("SMART command rejected (driver=%d, ide=%d)", driverErr, ideErr)}
+	}
+	if returned < sizeSendCmdOutHeader+smartAttributeDataSize ||
+		binary.LittleEndian.Uint32(out) != smartAttributeDataSize {
+		return nil, telemetryError{"invalid_response", "incomplete SMART response payload"}
+	}
+	return parseSMARTPage(out[sizeSendCmdOutHeader : sizeSendCmdOutHeader+smartAttributeDataSize])
+}
+
+func parseSMARTPage(page []byte) (*model.SMARTData, error) {
+	if len(page) != smartAttributeDataSize {
+		return nil, telemetryError{"invalid_response", "invalid SMART page length"}
+	}
+	if rev := binary.LittleEndian.Uint16(page); rev == 0 || rev == 0xffff {
+		return nil, telemetryError{"invalid_response", "invalid SMART page revision"}
+	}
+	var sum byte
+	for _, b := range page {
+		sum += b
+	}
+	if sum != 0 {
+		return nil, telemetryError{"invalid_response", "SMART page checksum mismatch"}
+	}
+	attrs := parseSMARTAttributes(page)
 	if len(attrs) == 0 {
-		return nil, fmt.Errorf("nessun attributo SMART leggibile da %s", path)
+		return nil, telemetryError{"invalid_response", "empty SMART attribute list"}
+	}
+	var seen [256]bool
+	for _, attr := range attrs {
+		if seen[attr.ID] {
+			return nil, telemetryError{"invalid_response", "duplicate SMART attribute"}
+		}
+		seen[attr.ID] = true
 	}
 	return &model.SMARTData{Attributes: attrs}, nil
 }
@@ -229,66 +242,6 @@ func parseSMARTAttributes(b []byte) []model.SMARTAttribute {
 		})
 	}
 	return out
-}
-
-// enrichSMART completa i dischi non NVMe con quello che Windows nasconde.
-//
-// Come per gli NVMe, un fallimento è normale e silenzioso: i box USB spesso
-// non traducono i comandi ATA, e alcuni controller li rifiutano. Quel disco
-// resta descritto com'era, e la regola che dichiara l'analisi parziale se ne
-// accorgerà da sola.
-func enrichSMART(snap *model.Snapshot) {
-	for i := range snap.Disks {
-		d := &snap.Disks[i]
-		// L'ordine di queste due condizioni non è estetico: è ciò che rende
-		// sicuro eseguire questa funzione in parallelo a enrichNVMe.
-		//
-		// Le due lavorano su insiemi di dischi disgiunti — quella NVMe salta
-		// tutto ciò che non è NVMe, questa salta gli NVMe — quindi non si
-		// pestano i piedi. Ma d.NVMe è un campo che l'altra *scrive*: leggerlo
-		// qui per un disco NVMe sarebbe una lettura concorrente a una
-		// scrittura, cioè una corsa critica. Non accade solo perché il primo
-		// controllo è vero per tutti gli NVMe e il secondo non viene mai
-		// valutato.
-		//
-		// Invertendoli il programma continuerebbe a compilare, a passare i
-		// test e a funzionare quasi sempre.
-		if d.BusType == "NVMe" || d.NVMe != nil {
-			continue
-		}
-
-		// Prima il comando ATA diretto, che vale per i dischi collegati
-		// internamente. Se fallisce, il disco potrebbe essere dentro un box
-		// esterno: si riprova imbustando il comando dentro uno SCSI.
-		s, err := readSMART(d.DeviceID)
-		if err != nil {
-			s, err = readSMARTViaSAT(d.DeviceID)
-		}
-		if err != nil {
-			continue
-		}
-		d.SMART = s
-
-		// I campi generici, quando Windows non li ha forniti, li prendiamo dal
-		// disco: così le regole già scritte funzionano anche senza privilegi.
-		if d.PowerOnHours == nil {
-			if v, ok := s.Raw(model.SMARTPowerOnHours); ok && v > 0 {
-				d.PowerOnHours = &v
-			}
-		}
-		if d.TemperatureC == nil {
-			if t, ok := temperaturaDaSMART(*s); ok {
-				d.TemperatureC = &t
-			}
-		}
-		if d.StartStopCycles == nil {
-			// Attributo 4, non 12: il 12 conta le accensioni, il 4 gli avvii del
-			// motore. Sono numeri diversi e solo il secondo misura usura meccanica.
-			if v, ok := s.Raw(model.SMARTStartStopCount); ok && v > 0 {
-				d.StartStopCycles = &v
-			}
-		}
-	}
 }
 
 // temperaturaDaSMART estrae i gradi dal conteggio grezzo.

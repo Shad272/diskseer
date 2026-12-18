@@ -4,12 +4,14 @@ package terminal
 
 import (
 	"encoding/json"
-	"github.com/shad272/diskseer/internal/platform"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/shad272/diskseer/internal/elevate"
+	"github.com/shad272/diskseer/internal/platform"
 )
 
 func TestMain(m *testing.M) {
@@ -39,6 +41,16 @@ func TestMain(m *testing.M) {
 func TestRealShellHandoffPreservesArgumentsDirectoryAndExit(t *testing.T) {
 	if os.Getenv("DISKSEER_LAUNCH_TESTS") == "" {
 		t.Skip("opt-in hidden native shell integration test")
+	}
+	if elevate.Elevato() {
+		// In elevated sessions the production child must refuse any request.
+		old := os.Args
+		os.Args = []string{old[0], childFlag}
+		defer func() { os.Args = old }()
+		if child, _, err := Receive(); !child || err == nil || err.Error() != "terminal handoff is unavailable in elevated sessions" {
+			t.Fatalf("elevated handoff not rejected: child=%v error=%v", child, err)
+		}
+		return
 	}
 	// On GitHub runners the PowerShell case twice missed the program's 10-second
 	// readiness limit (launch=false after 10.01 s and 10.20 s) and passed on the

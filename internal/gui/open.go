@@ -1,3 +1,5 @@
+//go:build !windows
+
 // Package gui apre il referto interattivo nell'applicazione predefinita del
 // sistema. Il report resta un normale file HTML: nessun server locale, porta
 // aperta o processo in background rallenta l'avvio o espone dati diagnostici.
@@ -20,8 +22,6 @@ func Open(path string) error {
 
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", abs)
 	case "darwin":
 		cmd = exec.Command("open", abs)
 	default:

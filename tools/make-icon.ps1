@@ -1,7 +1,7 @@
 # Genera l'icona multi-risoluzione e la copia del logo che finisce nel referto.
 #
 #   .\tools\make-icon.ps1
-#   go run tools\makesyso.go assets\diskseer.ico rsrc_windows_amd64.syso
+#   foreach ($arch in 'amd64','386','arm64') { go run tools/makesyso.go assets/diskseer.ico "rsrc_windows_$arch.syso" }
 #
 # Va rieseguito solo se cambia il logo. I file che produce stanno sotto
 # controllo di versione, quindi chi clona il progetto compila senza aver
@@ -12,18 +12,14 @@
 # anteprime grandi. Un'icona con una sola dimensione viene ridimensionata al
 # volo dal sistema, e su schermi ad alta densita' si vede.
 
+param([string]$Source)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
 $radice   = Split-Path -Parent $PSScriptRoot
-$sorgente = Join-Path $radice 'assets\diskseer-pulse-1024.png'
+$sorgente = Join-Path $radice 'assets\diskseer.png'
 $destIco  = Join-Path $radice 'assets\diskseer.ico'
 $destLogo = Join-Path $radice 'internal\report\logo.png'
-
-if (-not (Test-Path $sorgente)) { throw "logo sorgente non trovato: $sorgente" }
-
-$img = [System.Drawing.Image]::FromFile($sorgente)
-Write-Host "sorgente: $($img.Width)x$($img.Height) px"
 
 function ScalaPng($immagine, [int]$lato) {
     $bmp = New-Object System.Drawing.Bitmap $lato, $lato
@@ -42,8 +38,20 @@ function ScalaPng($immagine, [int]$lato) {
     # BinaryWriter piu' sotto ne scriverebbe uno solo per immagine invece
     # dell'intero PNG. E' un errore che non da' alcun messaggio: produce
     # semplicemente un'icona vuota.
-    , $ms.ToArray()
+    $bytes = $ms.ToArray()
+    $ms.Dispose()
+    , $bytes
 }
+
+if ($Source) {
+    $original = [System.Drawing.Image]::FromFile((Resolve-Path -LiteralPath $Source).Path)
+    try {
+        if ($original.Width -ne $original.Height) { throw 'Square artwork required' }
+        [IO.File]::WriteAllBytes($sorgente, (ScalaPng $original 512))
+    } finally { $original.Dispose() }
+}
+$img = [System.Drawing.Image]::FromFile($sorgente)
+Write-Host "sorgente: $($img.Width)x$($img.Height) px"
 
 $lati = @(16, 24, 32, 48, 64, 128, 256)
 $dati = @{}

@@ -59,6 +59,12 @@ function Write-Json($value) {
     }
     return [Convert]::ToString($value, [Globalization.CultureInfo]::InvariantCulture)
 }
+function Read-DiskNumber($value) {
+    $number = [uint32]0
+    if ($null -ne $value -and [uint32]::TryParse([string]$value, [ref]$number) -and $number -ne [uint32]::MaxValue) {
+        return [string]$number
+    }
+}
 
 $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $cs = Read-Instances 'Win32_ComputerSystem' | Select-Object -First 1
@@ -74,26 +80,38 @@ $system = @{
 }
 $notes = @()
 $disks = @()
+$seenDisks = @{}
+$invalidDiskRecord = $false
 $modernDisks = @()
-if (!$legacy -and (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
-    try { $modernDisks = @(Get-PhysicalDisk -ErrorAction Stop) } catch {}
+if (!$legacy -and (Get-Command Get-Disk -ErrorAction SilentlyContinue)) {
+    # MSFT_Disk.Number addresses the Windows disk. MSFT_PhysicalDisk.DeviceId
+    # belongs to its storage provider and can identify a different device.
+    try { $modernDisks = @(Get-Disk -ErrorAction Stop) } catch {}
 }
 if ($modernDisks.Count -gt 0) {
-    $sysDisk = -1
-    try { $sysDisk = (Get-Partition -DriveLetter ($env:SystemDrive).TrimEnd(':') -ErrorAction Stop | Get-Disk -ErrorAction Stop).Number } catch {}
-    $rel = @{}
-    if ($elevated -and (Get-Command Get-StorageReliabilityCounter -ErrorAction SilentlyContinue)) {
-        foreach ($p in $modernDisks) {
-            try { $rel[[string]$p.DeviceId] = $p | Get-StorageReliabilityCounter -ErrorAction Stop } catch {}
-        }
+    $sysDisks = @()
+    if ($env:SystemDrive -match '^[A-Za-z]:$') {
+        try {
+            $sysDisks = @(Get-Partition -DriveLetter ($env:SystemDrive).TrimEnd(':') -ErrorAction Stop |
+                Get-Disk -ErrorAction Stop | ForEach-Object { Read-DiskNumber $_.Number })
+        } catch {}
     }
+    $supportsReliability = $elevated -and (Get-Command Get-StorageReliabilityCounter -ErrorAction SilentlyContinue)
     foreach ($p in $modernDisks) {
-        $r = $rel[[string]$p.DeviceId]
+        $number = Read-DiskNumber $p.Number
+        if ($null -eq $number -or $seenDisks.ContainsKey($number)) {
+            $invalidDiskRecord = $true
+            continue
+        }
+        $r = $null
+        if ($supportsReliability) {
+            try { $r = $p | Get-StorageReliabilityCounter -ErrorAction Stop } catch {}
+        }
         $d = @{
-            deviceId=[string]$p.DeviceId; model=[string]$p.FriendlyName
-            mediaType=[string]$p.MediaType; busType=[string]$p.BusType
+            deviceId=$number; model=[string]$p.FriendlyName
+            mediaType='Unspecified'; busType=[string]$p.BusType
             healthStatus=[string]$p.HealthStatus; sizeBytes=[uint64]$p.Size
-            isSystemDisk=([string]$p.DeviceId -eq [string]$sysDisk)
+            isSystemDisk=($sysDisks -contains $number)
         }
         $fields = @{
             temperatureC='Temperature'; temperatureMaxC='TemperatureMax'; wearPercent='Wear'
@@ -101,40 +119,67 @@ if ($modernDisks.Count -gt 0) {
             readErrorsTotal='ReadErrorsTotal'; readErrorsUncorrected='ReadErrorsUncorrected'
             writeErrorsTotal='WriteErrorsTotal'; writeErrorsUncorrected='WriteErrorsUncorrected'
         }
-        foreach ($key in $fields.Keys) { if ($r -and $null -ne $r.PSObject.Properties[$fields[$key]].Value) { $d[$key] = $r.PSObject.Properties[$fields[$key]].Value } }
+        # Providers can represent both real zeros and unavailable counters as
+        # zero. Export positive provider readings; direct logs can attest zero.
+        foreach ($key in $fields.Keys) {
+            if ($r -and $r.PSObject.Properties[$fields[$key]].Value -gt 0) {
+                $d[$key] = $r.PSObject.Properties[$fields[$key]].Value
+            }
+        }
         $disks += $d
+        $seenDisks[$number] = $true
     }
-} else {
+}
+# Get-Disk can omit dynamic or provider-managed disks. Merge only the WMI
+# disks with a valid OS index which were absent from the primary inventory.
+$fallbackDisks = @(Read-Instances 'Win32_DiskDrive')
+if ($disks.Count -eq 0 -or @($fallbackDisks | Where-Object {
+    $number = Read-DiskNumber $_.Index
+    $null -ne $number -and !$seenDisks.ContainsKey($number)
+}).Count -gt 0) {
     $notes += 'legacy-storage'
     $systemIds = @{}
     # Association queries contain only a validated drive letter, never user text.
     if ($env:SystemDrive -match '^[A-Za-z]:$') {
         try {
             $q = "ASSOCIATORS OF {Win32_LogicalDisk.DeviceID='" + $env:SystemDrive + "'} WHERE AssocClass=Win32_LogicalDiskToPartition"
-            foreach ($partition in (Get-WmiObject -Query $q -ErrorAction Stop)) { $systemIds[[string]$partition.DiskIndex] = $true }
+            foreach ($partition in (Get-WmiObject -Query $q -ErrorAction Stop)) {
+                $number = Read-DiskNumber $partition.DiskIndex
+                if ($null -ne $number) { $systemIds[$number] = $true }
+            }
         } catch {}
     }
-    foreach ($p in (Read-Instances 'Win32_DiskDrive')) {
+    foreach ($p in $fallbackDisks) {
+        $number = Read-DiskNumber $p.Index
+        if ($null -eq $number -or $seenDisks.ContainsKey($number)) { continue }
         # WMI cannot reliably distinguish HDD, SSD or NVMe. Do not guess from
         # model strings or translate WMI Status=OK into SMART Healthy.
         $bus = 'Unspecified'
         if ($p.InterfaceType -eq 'USB') { $bus='USB' }
         $disks += @{
-            deviceId=[string]$p.Index; model=[string]$p.Model; mediaType='Unspecified'
+            deviceId=$number; model=[string]$p.Model; mediaType='Unspecified'
             busType=$bus; healthStatus=''; sizeBytes=[uint64]$p.Size
-            isSystemDisk=[bool]$systemIds[[string]$p.Index]
+            isSystemDisk=[bool]$systemIds[$number]
         }
+        $seenDisks[$number] = $true
     }
 }
+if ($invalidDiskRecord) { $notes += 'partial-disk-inventory' }
 $volumes = @()
 if (!$legacy -and (Get-Command Get-Volume -ErrorAction SilentlyContinue)) {
     try {
-        foreach ($v in (Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter })) {
-            $volumes += @{
+        foreach ($v in (Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter -match '^[A-Za-z]$' })) {
+            $volume = @{
                 driveLetter=[string]$v.DriveLetter; fileSystem=[string]$v.FileSystemType
                 healthStatus=[string]$v.HealthStatus; operationalStatus=(@($v.OperationalStatus) -join ', ')
-                sizeBytes=[uint64]$v.Size; freeBytes=[uint64]$v.SizeRemaining
             }
+            if ($v.Size -gt 0 -and $null -ne $v.SizeRemaining -and $v.SizeRemaining -ge 0 -and $v.SizeRemaining -le $v.Size) {
+                $volume.sizeBytes = [uint64]$v.Size
+                $volume.freeBytes = [uint64]$v.SizeRemaining
+            } else {
+                $volume.readError = 'unavailable'
+            }
+            $volumes += $volume
         }
     } catch {}
 }
@@ -142,7 +187,8 @@ if ($volumes.Count -eq 0) {
     $notes += 'legacy-volumes'
     foreach ($v in (Read-Instances 'Win32_LogicalDisk')) {
         # Skip disconnected media and network providers: no unbounded remote IO.
-        if (($v.DriveType -eq 2 -or $v.DriveType -eq 3) -and $v.Size -gt 0) {
+        if (($v.DriveType -eq 2 -or $v.DriveType -eq 3) -and $v.DeviceID -match '^[A-Za-z]:$' -and
+            $v.Size -gt 0 -and $null -ne $v.FreeSpace -and $v.FreeSpace -ge 0 -and $v.FreeSpace -le $v.Size) {
             $volumes += @{
                 driveLetter=([string]$v.DeviceID).TrimEnd(':'); fileSystem=[string]$v.FileSystem
                 healthStatus=''; operationalStatus=''; sizeBytes=[uint64]$v.Size; freeBytes=[uint64]$v.FreeSpace

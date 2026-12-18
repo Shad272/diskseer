@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 2,
+  "time": "2026-01-02T10:00:00Z",
+  "elevated": false,
+  "system": {"manufacturer": "Diskseer test fixture", "model": "Synthetic data", "os": "Windows", "chassis": "Desktop", "cores": 6, "threads": 12, "ramBytes": 17179869184},
+  "disks": [
+    {
+      "deviceId": "0", "model": "Fixture NVMe 1 TB", "busType": "NVMe", "mediaType": "SSD", "isSystemDisk": true, "sizeBytes": 1000000000000,
+      "temperatureC": 46, "wearPercent": 28, "powerOnHours": 5030, "healthStatus": "Healthy", "healthAvailability": "available", "healthSource": "nvme",
+      "nvme": {"criticalWarning": 0, "compositeTempReported": true, "compositeTempC": 46, "availableSparePct": 100, "availableSpareThresholdPct": 10, "percentageUsedPct": 28, "mediaErrors": 4, "unsafeShutdowns": 9, "powerCycles": 611, "powerOnHours": 5030, "dataUnitsWritten": 9325000, "warningTempTimeMinutes": 15}
+    },
+    {
+      "deviceId": "1", "model": "Fixture SATA HDD 2 TB", "busType": "SATA", "mediaType": "HDD", "sizeBytes": 2000000000000,
+      "temperatureC": 38, "powerOnHours": 16310, "healthStatus": "Healthy", "healthAvailability": "available", "healthSource": "ata_smart",
+      "smart": {"attributes": [
+        {"id": 5, "name": "Reallocated sectors", "raw": 8, "current": 100, "worst": 100},
+        {"id": 197, "name": "Pending sectors", "raw": 3, "current": 100, "worst": 100},
+        {"id": 198, "name": "Offline uncorrectable", "raw": 0, "current": 100, "worst": 100},
+        {"id": 199, "name": "CRC transfer errors", "raw": 10, "current": 100, "worst": 100}
+      ]}
+    },
+    {
+      "deviceId": "2", "model": "Fixture USB enclosure", "busType": "USB", "mediaType": "Unspecified", "sizeBytes": 500000000000,
+      "healthStatus": "Healthy", "healthAvailability": "unsupported"
+    }
+  ],
+  "volumes": [
+    {"driveLetter": "C", "fileSystem": "NTFS", "sizeBytes": 999000000000, "freeBytes": 280000000000, "healthStatus": "Healthy", "operationalStatus": "OK"},
+    {"driveLetter": "D", "fileSystem": "NTFS", "sizeBytes": 1990000000000, "freeBytes": 170000000000, "healthStatus": "Warning", "operationalStatus": "Scan Needed"}
+  ]
+}

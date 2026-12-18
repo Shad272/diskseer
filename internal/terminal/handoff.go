@@ -3,11 +3,14 @@ package terminal
 import (
 	"encoding/json"
 	"errors"
-	"github.com/shad272/diskseer/internal/safefile"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/shad272/diskseer/internal/elevate"
+	"github.com/shad272/diskseer/internal/safefile"
 )
 
 const childFlag = "--terminal-child"
@@ -25,11 +28,26 @@ func Receive() (bool, func(int), error) {
 	if len(os.Args) != 2 || os.Args[1] != childFlag {
 		return false, func(int) {}, nil
 	}
+	if elevate.Elevato() {
+		return true, nil, errors.New("terminal handoff is unavailable in elevated sessions")
+	}
 	dir := os.Getenv(handoffEnv)
 	if !filepath.IsAbs(dir) {
 		return true, nil, errors.New("invalid terminal handoff")
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "request.json"))
+	path, err := safefile.LocalPath(filepath.Join(dir, "request.json"))
+	if err != nil {
+		return true, nil, errors.New("invalid terminal handoff path")
+	}
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return true, nil, errors.New("terminal request unavailable")
+	}
+	requestFile, err := os.Open(path)
+	if err != nil {
+		return true, nil, errors.New("terminal request unavailable")
+	}
+	raw, err := io.ReadAll(io.LimitReader(requestFile, (1<<20)+1))
+	requestFile.Close()
 	if err != nil || len(raw) > 1<<20 {
 		return true, nil, errors.New("terminal request unavailable")
 	}
@@ -37,7 +55,11 @@ func Receive() (bool, func(int), error) {
 	if err := json.Unmarshal(raw, &request); err != nil {
 		return true, nil, err
 	}
-	if err := os.Chdir(request.Directory); err != nil {
+	checked, err := safefile.LocalPath(filepath.Join(request.Directory, "diskseer.cwd"))
+	if err != nil || !filepath.IsAbs(request.Directory) {
+		return true, nil, errors.New("invalid working directory")
+	}
+	if err := os.Chdir(filepath.Dir(checked)); err != nil {
 		return true, nil, err
 	}
 	if err := safefile.Write(filepath.Join(dir, "ready"), []byte(strconv.Itoa(os.Getpid()))); err != nil {
